@@ -271,6 +271,7 @@ class LemmaHits:
         from library import scopes
 
         self.db = db
+        self.source, self.scope = source, scope
         lemma_id = db.execute(
             "SELECT id FROM lex_lemmas WHERE source=? AND lemma=?", (source, lemma)
         ).fetchone()[0]
@@ -285,6 +286,36 @@ class LemmaHits:
 
     def __len__(self):
         return self.total
+
+    def index_at(self, k, position):
+        """Select the source token when it is in scope, otherwise the first hit."""
+        count, present = self.db.execute(
+            f"""SELECT count(*), max((t.k,t.position) = (?,?))
+                FROM lex_tokens t WHERE {self.where} AND (t.k,t.position) <= (?,?)""",
+            (k, position, *self.params, k, position),
+        ).fetchone()
+        return count - 1 if present else 0
+
+    def verse_index(self, k):
+        """Return the row of the first occurrence in a known matching verse."""
+        return self.db.execute(
+            f"SELECT count(*) FROM lex_tokens t WHERE {self.where} AND t.k < ?",
+            (*self.params, k),
+        ).fetchone()[0]
+
+    def passages(self, versions):
+        """Return one reader result per available verse in edition priority order."""
+        hits = {}
+        for version in versions:
+            for row in self.db.execute(
+                f"""SELECT v.k,v.version,v.text FROM verses v
+                    WHERE v.version=? AND v.k IN (
+                        SELECT t.k FROM lex_tokens t WHERE {self.where}
+                    )""",
+                (version, *self.params),
+            ):
+                hits.setdefault(row[0], row)
+        return [hits[k] for k in sorted(hits)]
 
     def window(self, start, size):
         size = min(size, self.total - start)

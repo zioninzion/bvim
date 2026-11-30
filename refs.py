@@ -202,6 +202,46 @@ def search_ranges(query):
     return ranges
 
 
+# Match known book names in prose before passing citations to the search parser.
+def _citation_books():
+    spellings = {
+        re.sub(r"\s+", r"\\s*", name)
+        for line in BOOKS
+        for full, short in [line.split("|")]
+        for name in (full, *short.split())
+    }
+    spellings = {re.sub(r"^([1-3])(?=[A-Za-z])", r"\1\\s*", name) for name in spellings}
+    return "(?:" + "|".join(sorted(spellings, key=lambda name: (-len(name), name))) + ")"
+
+
+@lru_cache(maxsize=1)
+def _note_citation_pattern():
+    verse = r"[0-9]{1,3}\s*[:.]\s*[0-9]{1,3}"
+    end = rf"(?:{verse}|[0-9]{{1,3}})"
+    dash = r"\s*[-–—]\s*"
+    start = rf"{_citation_books()}\.?\s*{verse}"
+    # A comma can introduce a verse number or a grouped number in the prose.
+    comma = r",\s*(?![0-9]{1,3},[0-9]{3}(?![0-9]))"
+    return re.compile(
+        rf"(?<!\w){start}"
+        rf"(?:{dash}(?:{start}|{end}))?"
+        rf"(?:\s*(?:{comma}{end}|;\s*{verse})(?:{dash}{end})?)*(?!\w)",
+        re.IGNORECASE,
+    )
+
+
+def note_reference_query(text):
+    """Return a reference search for citations in their order of appearance."""
+    references = []
+    for citation in _note_citation_pattern().finditer(text):
+        try:
+            search_ranges("ref:" + citation[0])
+        except ValueError:
+            continue
+        references.append(citation[0])
+    return "ref: " + "; ".join(references) if references else ""
+
+
 def launch_target(value):
     """Resolve one passage, or return a query for the search results browser."""
     try:

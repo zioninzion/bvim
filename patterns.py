@@ -4,6 +4,7 @@ import re
 from fnmatch import translate
 from functools import lru_cache
 
+import greek
 from library import SearchCounts, scopes
 
 
@@ -24,6 +25,7 @@ def distance_within(word, target, maximum):
 
 
 def _scan(db, versions, query, scope, mode, tolerance, count_all):
+    query = greek.fold(query)
     tokens = re.compile(r"\w+", re.UNICODE)
     if mode == "fuzzy":
         target = query.casefold()
@@ -60,7 +62,7 @@ def _scan(db, versions, query, scope, mode, tolerance, count_all):
         (*versions, *(k for pair in limits for k in pair)),
     )
     for row in rows:
-        occurrences = matches(row[2])
+        occurrences = matches(greek.fold(row[2]))
         count = (
             sum(1 for _ in occurrences)
             if count_all
@@ -72,13 +74,13 @@ def _scan(db, versions, query, scope, mode, tolerance, count_all):
 
 def scan(db, versions, query, scope, limit, mode, tolerance, sort="exact"):
     deferred = []
-    exact = query.casefold()
+    exact = greek.fold(query).casefold()
     emitted = 0
     for row, _ in _scan(db, versions, query, scope, mode, tolerance, False):
         if (
             sort == "exact"
             and mode == "fuzzy"
-            and exact not in re.findall(r"\w+", row[2].casefold())
+            and exact not in re.findall(r"\w+", greek.fold(row[2]).casefold())
         ):
             if limit is None or len(deferred) < limit:
                 deferred.append(row)

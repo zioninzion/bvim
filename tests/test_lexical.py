@@ -53,6 +53,15 @@ class LexicalTest(unittest.TestCase):
         for name in ("A", "B"):
             library.install(self.db, self.file, name)
 
+    def test_uppercase_q_is_entered_in_lexical_prompts(self):
+        self.translations()
+        for keys, prompt in (("L/", "/Q"), ("Lo:", ":Q")):
+            with self.subTest(prompt=prompt), patch.object(curses, "curs_set"):
+                state = State(self.db, ["A"], "John 1:1")
+                screen = Screen(keys + "Q\x1bQ", (16, 80))
+                interact(screen, state)
+                self.assertTrue(any(line.startswith(prompt) for line in screen.output))
+
     def test_attested_greek_and_morphology(self):
         words = lexical.verse(self.db, JOHN)
         self.assertEqual(len(words), 17)
@@ -265,7 +274,7 @@ class LexicalTest(unittest.TestCase):
         self.db.close()
         db = library.connect(self.path)
         self.addCleanup(db.close)
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
         self.assertEqual(library.search_counts(db, ["A"], "first").hits, 1)
         self.assertEqual(db.execute("SELECT k FROM marks").fetchone()[0], JOHN)
         self.assertEqual(
@@ -296,7 +305,9 @@ class LexicalTest(unittest.TestCase):
             screen = Screen("Loj\n\x0fq", (24, 80))
             interact(screen, state)
             self.assertEqual(state.k, JOHN)
-            self.assertEqual(state.hits, before[2])
+            self.assertEqual(
+                [(k, v) for k, v, _ in state.hits], [(JOHN, "A"), (ROM, "A")]
+            )
             self.assertEqual(state.forward[-1][1], ROM)
             screen = Screen("\t\x1b", (12, 60))
             lexpane.show(screen, self.db, bounds("Mk1:1")[0])
@@ -308,7 +319,8 @@ class LexicalTest(unittest.TestCase):
         self.assertTrue(any("n43001001005" in line for line in screen.output))
 
         screen = Screen("oGggu\n", (24, 100))
-        self.assertEqual(lexpane.show(screen, self.db, JOHN), ROM)
+        target, _ = lexpane.show(screen, self.db, JOHN)
+        self.assertEqual(target["k"], ROM)
 
     def test_reader_and_concordance_share_scope(self):
         self.translations()
@@ -328,12 +340,29 @@ class LexicalTest(unittest.TestCase):
         self.assertEqual(state.scope, "Rom 8:2")
 
         screen = Screen("o:sc\nj\n", (24, 100))
-        target = lexpane.show(
+        target, _ = lexpane.show(
             screen, self.db, JOHN, scope=state.scope, set_scope=state.set_scope
         )
-        self.assertEqual(target, ROM)
+        self.assertEqual(target["k"], ROM)
         self.assertIsNone(state.scope)
         self.assertTrue(any("1/2  Scope all books" in line for line in screen.output))
+
+    def test_reopen_occurrences_preserves_token_and_previews_translation(self):
+        self.translations()
+        state = State(self.db, ["A"], "John 1:1")
+        screen = Screen("L5Gojlo\x1bno\x1bq", (24, 100))
+        with patch.object(curses, "curs_set"):
+            interact(screen, state)
+
+        self.assertEqual(state.occurrence_position, 8)
+        selections = [
+            line
+            for _, _, line, attr in screen.paint
+            if "John 1:1  #8" in line and attr & curses.A_REVERSE
+        ]
+        self.assertEqual(len(selections), 3)
+        self.assertTrue(any("A  first second" in line for line in screen.output))
+        self.assertTrue(any("1/1 · o occurrences" in line for line in screen.output))
 
 
 @unittest.skipUnless(

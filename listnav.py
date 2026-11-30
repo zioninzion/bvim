@@ -34,7 +34,11 @@ class ListNavigation:
                 target.append(index)
                 index = source.pop()
             return index
-        if key in ("g", "G"):
+        if key == "KEY_HOME":
+            destination = 0
+        elif key == "KEY_END":
+            destination = size - 1
+        elif key in ("g", "G"):
             destination = count - 1 if numbered else (0 if key == "g" else size - 1)
         elif key in STEPS:
             destination = index + count * STEPS[key]

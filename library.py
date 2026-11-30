@@ -1,6 +1,5 @@
 """Local Bible library. Public operations use edition plus canonical location."""
 
-import hashlib
 import os
 import re
 import sqlite3
@@ -8,54 +7,79 @@ from itertools import chain, islice
 from pathlib import Path
 from typing import NamedTuple
 
+import greek
 import lexical
 import study
 import styled
 from refs import book, bounds, label, loc, parts, search_ranges
 
+SCHEMA_VERSION = 7
+
 SCHEMA = (
     """
-BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS editions(name TEXT PRIMARY KEY COLLATE NOCASE, source TEXT, license TEXT, digest TEXT, versification TEXT);
 CREATE TABLE IF NOT EXISTS verses(version TEXT COLLATE NOCASE REFERENCES editions ON DELETE CASCADE,
  k INTEGER, text TEXT NOT NULL, prefix TEXT, ending TEXT, seq INTEGER, UNIQUE(version,k));
 CREATE INDEX IF NOT EXISTS original_order ON verses(version,seq);
-CREATE VIRTUAL TABLE IF NOT EXISTS idx USING fts5(text,content='verses',content_rowid='rowid');
-CREATE TRIGGER IF NOT EXISTS verse_add AFTER INSERT ON verses BEGIN
- INSERT INTO idx(rowid,text) VALUES(new.rowid,new.text); END;
-CREATE TRIGGER IF NOT EXISTS verse_del AFTER DELETE ON verses BEGIN
- INSERT INTO idx(idx,rowid,text) VALUES('delete',old.rowid,old.text); END;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS marks(name TEXT PRIMARY KEY,version TEXT COLLATE NOCASE REFERENCES editions ON DELETE CASCADE,k INTEGER);
 """
     + study.SCHEMA
     + lexical.SCHEMA
-    + """
-PRAGMA user_version=4;
-COMMIT;
-"""
 )
 LINE = re.compile(r"((.+?)[ \t]+([0-9]+):([0-9]+)[ \t])(.*)")
 
 
-def _migrate_substring_index(db):
+def _create_search_index(db, name, tokenizer, trigger):
+    db.execute(
+        f"CREATE VIRTUAL TABLE {name} USING "
+        f"fts5(text,content='search_verses',content_rowid='rowid',tokenize='{tokenizer}')"
+    )
+    db.execute(f"""CREATE TRIGGER {trigger}_add AFTER INSERT ON verses BEGIN
+        INSERT INTO {name}(rowid,text) VALUES(new.rowid,fold_greek(new.text)); END""")
+    db.execute(f"""CREATE TRIGGER {trigger}_del AFTER DELETE ON verses BEGIN
+        INSERT INTO {name}({name},rowid,text)
+        VALUES('delete',old.rowid,fold_greek(old.text)); END""")
+    db.execute(f"INSERT INTO {name}({name}) VALUES('rebuild')")
+
+
+def _migrate(db):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if db.execute("PRAGMA user_version").fetchone()[0] != 4:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
             return
-        try:
-            db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS substring_idx USING
-                fts5(text,content='verses',content_rowid='rowid',tokenize='trigram')""")
-        except sqlite3.OperationalError as error:
-            if "no such tokenizer" not in str(error):
-                raise
-        else:
-            db.execute("""CREATE TRIGGER IF NOT EXISTS substring_add AFTER INSERT ON verses BEGIN
-                INSERT INTO substring_idx(rowid,text) VALUES(new.rowid,new.text); END""")
-            db.execute("""CREATE TRIGGER IF NOT EXISTS substring_del AFTER DELETE ON verses BEGIN
-                INSERT INTO substring_idx(substring_idx,rowid,text) VALUES('delete',old.rowid,old.text); END""")
-            db.execute("INSERT INTO substring_idx(substring_idx) VALUES('rebuild')")
-        db.execute("PRAGMA user_version=5")
+        if not 0 <= version < SCHEMA_VERSION:
+            raise ValueError(f"Unsupported library schema {version}")
+        if version < 6:
+            if version == 1:
+                db.execute("ALTER TABLE links ADD COLUMN position INTEGER")
+                db.execute("ALTER TABLE links ADD COLUMN surface TEXT")
+            if version in (1, 2):
+                db.execute(
+                    "ALTER TABLE editions ADD COLUMN versification TEXT DEFAULT 'unspecified'"
+                )
+            if version <= 3:
+                schema = SCHEMA if version == 0 else lexical.SCHEMA
+                for statement in schema.strip().rstrip(";").split(";"):
+                    db.execute(statement)
+
+            for trigger in ("verse_add", "verse_del", "substring_add", "substring_del"):
+                db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            db.execute("DROP TABLE IF EXISTS idx")
+            db.execute("DROP TABLE IF EXISTS substring_idx")
+            db.execute("""CREATE VIEW IF NOT EXISTS search_verses AS
+                SELECT rowid, fold_greek(text) AS text FROM verses""")
+            _create_search_index(db, "idx", "unicode61", "verse")
+            try:
+                _create_search_index(db, "substring_idx", "trigram", "substring")
+            except sqlite3.OperationalError as error:
+                if "no such tokenizer" not in str(error):
+                    raise
+        db.execute("""CREATE TABLE IF NOT EXISTS bookmarks(
+            version TEXT COLLATE NOCASE REFERENCES editions ON DELETE CASCADE,
+            k INTEGER, added_at TEXT NOT NULL, PRIMARY KEY(version, k))""")
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
 def connect(path=None):
@@ -65,30 +89,29 @@ def connect(path=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
     db.execute("PRAGMA foreign_keys=ON")
-    version = db.execute("pragma user_version").fetchone()[0]
-    if version == 0:
-        db.executescript(SCHEMA)
-    elif version in (1, 2):
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            version = db.execute("pragma user_version").fetchone()[0]
-            if version == 1:
-                db.execute("ALTER TABLE links ADD COLUMN position INTEGER")
-                db.execute("ALTER TABLE links ADD COLUMN surface TEXT")
-            if version <= 2:
-                db.execute(
-                    "ALTER TABLE editions ADD COLUMN versification TEXT DEFAULT 'unspecified'"
-                )
-                db.execute("PRAGMA user_version=3")
-    elif version not in (3, 4, 5):
-        raise ValueError(f"Unsupported library schema {version}")
-    if 1 <= version <= 3:
-        db.executescript(
-            "BEGIN IMMEDIATE;\n" + lexical.SCHEMA + "\nPRAGMA user_version=4; COMMIT;"
-        )
-    if version < 5:
-        _migrate_substring_index(db)
+    db.create_function("fold_greek", 1, greek.fold, deterministic=True)
+    if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        _migrate(db)
     return db
+
+
+def toggle_bookmark(db, version, k):
+    from datetime import datetime, timezone
+
+    with db:
+        if db.execute(
+            "DELETE FROM bookmarks WHERE version=? AND k=?", (version, k)
+        ).rowcount:
+            return False
+        added_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        db.execute("INSERT INTO bookmarks VALUES(?,?,?)", (version, k, added_at))
+    return True
+
+
+def bookmarks(db):
+    return db.execute("""SELECT b.k, b.version, b.added_at FROM bookmarks b
+        JOIN verses v ON v.version=b.version AND v.k=b.k
+        ORDER BY b.added_at, b.version COLLATE BINARY, b.k""").fetchall()
 
 
 def install(
@@ -100,6 +123,8 @@ def install(
     replace=False,
     versification="unspecified",
 ):
+    import hashlib
+
     if not re.fullmatch(r"[\w.-]+", name):
         raise ValueError(
             "Use letters, numbers, dots, underscores or hyphens for the translation ID"
@@ -273,6 +298,7 @@ def search_counts(db, versions, query, scope=None):
     ranges = search_ranges(query)
     if ranges is not None:
         return _reference_rows(db, versions, ranges, scope, count=True)
+    query = greek.fold(query)
     literal = _substring_query(query)
     if literal is not None:
         return SearchCounts.from_highlights(
@@ -284,7 +310,8 @@ def search_counts(db, versions, query, scope=None):
     # One ASCII byte per highlighted region. LIMIT keeps highlight() inside
     # the FTS row query, where SQLite makes the matched positions available.
     sql = f"""SELECT coalesce(sum(n),0),count(distinct k) FROM (
-        SELECT k,length(cast(highlight(idx,0,'+','') AS blob))-length(cast(v.text AS blob)) AS n
+        SELECT k,length(cast(highlight(idx,0,'+','') AS blob))
+            - length(cast(idx.text AS blob)) AS n
         {source} LIMIT -1)"""
     try:
         return SearchCounts(*db.execute(sql, args).fetchone())
@@ -296,6 +323,7 @@ def search(db, versions, query, scope=None, limit=-1, highlight=False, sort="exa
     ranges = search_ranges(query)
     if ranges is not None:
         return _reference_rows(db, versions, ranges, scope, limit=limit)
+    query = greek.fold(query)
     literal = _substring_query(query)
     if literal is not None:
         return _search_with_substrings(
@@ -306,7 +334,7 @@ def search(db, versions, query, scope=None, limit=-1, highlight=False, sort="exa
 
 def _fts_rows(db, versions, query, scope, limit, highlight, sort):
     source, args = _search_filter(versions, query, scope)
-    body = "highlight(idx,0,?,?)" if highlight else "v.text"
+    body = "v.text,highlight(idx,0,?,?)" if highlight else "v.text"
     order = "rank,k,version" if sort == "relevance" else "k,version"
     order_args = ()
     if sort == "exact":
@@ -323,7 +351,7 @@ def _fts_rows(db, versions, query, scope, limit, highlight, sort):
         if plain:
             prefix = not quoted and plain.endswith("*")
             literal = plain[:-1] if prefix else plain
-            priorities = ["(v.text = ? COLLATE NOCASE) DESC"]
+            priorities = ["(fold_greek(v.text) = ? COLLATE NOCASE) DESC"]
             order_args = (literal,)
             if not quoted and (prefix or len(literal.split()) > 1):
                 priorities.append(
@@ -340,10 +368,17 @@ def _fts_rows(db, versions, query, scope, limit, highlight, sort):
             (*markers, *args, *order_args, limit),
         ).fetchall()
         if highlight:
-            return [(k, v, styled.from_fts(text)) for k, v, text in rows]
+            return [(k, v, _highlighted(text, markup)) for k, v, text, markup in rows]
         return rows
     except sqlite3.OperationalError as e:
         raise ValueError(f"Search failed: {e}") from e
+
+
+def _highlighted(text, markup):
+    marked = styled.from_fts(markup)
+    if isinstance(marked, styled.MatchedText):
+        return styled.MatchedText(text, greek.source_spans(text, marked, marked.spans))
+    return text
 
 
 def _substring_query(query):
@@ -369,23 +404,30 @@ def _substring_rows(db, versions, literal, scope):
     if len(literal) >= 3 and has_substring_index(db):
         expression = '"' + literal.replace('"', '""') + '"'
         rows = db.execute(
-            f"""SELECT v.k,v.version,highlight(substring_idx,0,?,?)
+            f"""SELECT v.k,v.version,v.text,highlight(substring_idx,0,?,?)
             FROM substring_idx CROSS JOIN verses v ON v.rowid=substring_idx.rowid
             WHERE substring_idx MATCH ? AND {restriction}
             ORDER BY v.k,v.version""",
             (styled.START, styled.END, expression, *args),
         )
-        for k, version, text in rows:
-            yield k, version, styled.from_fts(text)
+        for k, version, text, markup in rows:
+            yield k, version, _highlighted(text, markup)
     else:
         pattern = re.compile(re.escape(literal), re.IGNORECASE)
-        for k, version, text in db.execute(
-            f"SELECT k,version,text FROM verses WHERE {restriction} ORDER BY k,version",
-            args,
-        ):
-            spans = [match.span() for match in pattern.finditer(text)]
-            if spans:
-                yield k, version, styled.MatchedText(text, spans)
+        yield from _scan_matches(db, restriction, args, pattern)
+
+
+def _scan_matches(db, restriction, args, pattern):
+    for k, version, text in db.execute(
+        f"SELECT k,version,text FROM verses WHERE {restriction} ORDER BY k,version",
+        args,
+    ):
+        folded = greek.fold(text)
+        spans = [match.span() for match in pattern.finditer(folded)]
+        if spans:
+            yield k, version, styled.MatchedText(
+                text, greek.source_spans(text, folded, spans)
+            )
 
 
 def _one_gap_rows(db, versions, word, scope):
@@ -405,13 +447,7 @@ def _one_gap_rows(db, versions, word, scope):
             candidates.append("length(text) != length(cast(text AS blob))")
         restriction += " AND (" + " OR ".join(candidates) + ")"
         args += tuple(f"%{left}_{right}%" for left, right in splits)
-    for k, version, text in db.execute(
-        f"SELECT k,version,text FROM verses WHERE {restriction} ORDER BY k,version",
-        args,
-    ):
-        spans = [match.span() for match in pattern.finditer(text)]
-        if spans:
-            yield k, version, styled.MatchedText(text, spans)
+    yield from _scan_matches(db, restriction, args, pattern)
 
 
 def _search_with_substrings(

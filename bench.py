@@ -202,8 +202,8 @@ def main():
                 term = Terminal(keys + "q")
                 with (
                     patch.object(curses, "curs_set"),
-                    patch("reader.shutil.which", return_value="pbcopy"),
-                    patch("reader.subprocess.run"),
+                    patch("shutil.which", return_value="pbcopy"),
+                    patch("subprocess.run"),
                 ):
                     samples.append(timed(interact, term, s))
             print(

@@ -1,13 +1,10 @@
 """Offline Bible reader, concordance and translation manager."""
 
-import argparse
 import json
 import sqlite3
 import sys
 from contextlib import closing
-from pathlib import Path
 
-import lexcli
 import lexical
 import library
 import study
@@ -37,12 +34,27 @@ def emit(rows, fmt):
 
 
 def parser():
+    import argparse
+    from pathlib import Path
+
+    import lexcli
+
     p = argparse.ArgumentParser(prog="bvim", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
     lexcli.arguments(sub)
     sub.add_parser(
         "setup", help="interactively install translations and study resources"
     )
+    bundle = sub.add_parser("bundle", help="import or export portable library bundles")
+    actions = bundle.add_subparsers(dest="action", required=True)
+    writer = actions.add_parser("export")
+    writer.add_argument("file", type=Path)
+    writer.add_argument("--scope", choices=("full", "personal", "resources"), default="full")
+    writer.add_argument("--select", action="append", default=[], metavar="RESOURCE")
+    loader = actions.add_parser("import")
+    loader.add_argument("file", type=Path)
+    loader.add_argument("--into", type=Path, metavar="NEW_LIBRARY")
+    loader.add_argument("--dry-run", action="store_true")
     sub.add_parser("history")
     sub.add_parser("reindex")
     i = sub.add_parser("import")
@@ -98,23 +110,50 @@ def parser():
     return p, sub.choices
 
 
+def run_tui(db, versions=None, value=""):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("Interactive reader requires a terminal. Use bvim read REF.")
+    if not db.execute("SELECT 1 FROM editions LIMIT 1").fetchone():
+        from setup_library import run as setup
+
+        if not setup(db):
+            return 0
+    if versions:
+        selected = [library.edition(db, v.strip()) for v in versions.split(",")]
+    else:
+        selected = [library.edition(db)]
+        saved = db.execute("SELECT value FROM settings WHERE key='panes'").fetchone()
+        if saved:
+            installed = {r[0] for r in db.execute("SELECT name FROM editions")}
+            selected = [v for v in json.loads(saved[0]) if v in installed] or selected
+    import reader
+
+    reader.open_reader(db, selected, value)
+    return 0
+
+
 def run(db, a):
     cmd = a.cmd
-    if cmd in ("tui", "setup"):
+    if cmd == "tui":
+        return run_tui(db, a.versions, " ".join(a.input))
+    if cmd == "setup":
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            if cmd == "setup":
-                raise ValueError("Library setup requires an interactive terminal.")
-            raise ValueError(
-                "Interactive reader requires a terminal. Use bvim read REF."
-            )
-        if (
-            cmd == "setup"
-            or not db.execute("SELECT 1 FROM editions LIMIT 1").fetchone()
-        ):
-            from setup_library import run as setup
+            raise ValueError("Library setup requires an interactive terminal.")
+        from setup_library import run as setup
 
-            if not setup(db) or cmd == "setup":
-                return 0
+        setup(db)
+        return 0
+    if cmd == "bundle":
+        from bundles import export_bundle, import_bundle
+
+        if a.action == "export":
+            print(export_bundle(db, a.file, a.scope, a.select))
+        else:
+            print("\n".join(import_bundle(db, a.file, into=a.into, dry_run=a.dry_run)))
+        return 0
+    if cmd in ("data", "lex", "morph", "lookup", "occurrences"):
+        import lexcli
+
     if cmd == "data":
         return lexcli.data(db, a)
     if cmd == "lex":
@@ -122,9 +161,19 @@ def run(db, a):
     if cmd == "morph":
         return lexcli.hits(db, a)
     if cmd == "history":
-        row = db.execute("SELECT value FROM settings WHERE key='history'").fetchone()
-        for vs, k in json.loads(row[0]) if row else []:
-            print(label(k), ",".join(vs), sep="\t")
+        from reader import NAVIGATION_LIMIT, navigation_time
+
+        settings = dict(db.execute(
+            "SELECT key,value FROM settings WHERE key IN ('navigation_history','history')"
+        ))
+        saved = json.loads(settings.get("navigation_history", "{}"))
+        positions = [*saved.get("back", [])]
+        if saved.get("current"):
+            positions.append(saved["current"])
+        if not positions:
+            positions = json.loads(settings.get("history", "[]"))
+        for versions, k, *stamp in positions[-NAVIGATION_LIMIT:]:
+            print(label(k), ",".join(versions), navigation_time(stamp[0] if stamp else None), sep="\t")
     elif cmd == "reindex":
         with db:
             db.execute("INSERT INTO idx(idx) VALUES('rebuild')")
@@ -232,20 +281,7 @@ def run(db, a):
                     file=sys.stderr,
                 )
         value = " ".join(a.input)
-        if cmd == "tui":
-            if not a.versions:
-                saved = db.execute(
-                    "SELECT value FROM settings WHERE key='panes'"
-                ).fetchone()
-                installed = {r[0] for r in db.execute("SELECT name FROM editions")}
-                if saved:
-                    versions = [
-                        v for v in json.loads(saved[0]) if v in installed
-                    ] or versions
-            import reader
-
-            reader.open_reader(db, versions, value)
-        elif cmd == "search":
+        if cmd == "search":
             if a.limit is not None and a.limit < 1:
                 raise ValueError("--limit must be positive")
             if a.sort == "relevance" and a.mode != "fts":
@@ -311,12 +347,9 @@ def run(db, a):
     return 0
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
+def parse_args(argv):
     p, commands = parser()
-    if not argv:
-        argv = ["tui"]
-    elif "--print" in argv or "--search" in argv:
+    if "--print" in argv or "--search" in argv:
         flag = "--search" if "--search" in argv else "--print"
         argv.remove(flag)
         argv.insert(0, "search" if flag == "--search" else "read")
@@ -333,10 +366,15 @@ def main(argv=None):
                     argv.extend(["--versions", read_args.versions])
             else:
                 argv.insert(0, "read")
-    a = p.parse_args(argv)
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(argv) if argv else None
     try:
         with closing(library.connect()) as db:
-            return run(db, a)
+            return run(db, args) if args is not None else run_tui(db)
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError:

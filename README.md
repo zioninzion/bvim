@@ -13,7 +13,7 @@ bvim
 
 On the first interactive launch of an empty library, choose a translation by number, or type its abbreviation or name to filter the list. Enter several numbers together, such as `1,5,6`, or an inclusive range like `1-11`, or build a selection across searches. Press `i` to install the selected translations and study resources, then Enter to open the reader. Press `l` to select local verse-per-line files. Enter a path, a glob such as `*.txt`, or a regex such as `re:^(KJV|YLT)\.txt$`. Patterns match filenames in the current directory. A blank entry lists `.txt` files for selection by number or range. The filename stem becomes the translation ID, with spaces and other unsupported characters replaced by underscores. Run `bvim setup` to reopen the installer later. Catalog items download when you start installation and are available offline after installation.
 
-The default menu offers ASV, WEB, BSB, KJV, Darby and YLT from a pinned [thiagobodruk/bible snapshot](https://github.com/thiagobodruk/bible/tree/4c8b8a4a7bd75fee381e1b55523b152191d6a1a5). Search by abbreviation or name to find other upstream editions, such as ESV or NIV, and import them from a local file. Catalog downloads use the collection’s verse numbering. Some verses shift after an omission, so use a local edition file if you need published verse numbering. [Import formats and source details](docs/data.md)
+The default menu offers ASV, WEB, BSB, KJV, Darby and YLT from a pinned [thiagobodruk/bible snapshot](https://github.com/thiagobodruk/bible/tree/4c8b8a4a7bd75fee381e1b55523b152191d6a1a5). Select **OSHB** for the pointed Hebrew and Aramaic text of the Westminster Leningrad Codex. After installation, open it with `bvim tui Genesis 1:1 -V OSHB`. Select **NESTLE1904** for Eberhard Nestle’s Greek New Testament. After installation, open it with `bvim tui John 1:1 -V NESTLE1904`. Catalog editions preserve their source verse numbering. Search by abbreviation or name to find other upstream editions, such as ESV or NIV, and import them from a local file. [Import formats and source details](docs/data.md)
 
 | Run in a terminal | What opens |
 |---|---|
@@ -30,9 +30,17 @@ passage='Jn 3:16, 18-21; Rom 8.1-2'
 bvim "$passage"
 ```
 
-For a short navigation exercise, run `bvim Jn 3:16`. Press `l` to reach John 4:1 and Ctrl-O to return. Type `ma` to mark John 3:16, then use `'a` to return there in a later session. Press `?` for the key reference and `q` to quit the reader.
+For a short navigation exercise, run `bvim Jn 3:16`. Press `l` to reach John 4:1 and Ctrl-O to return. Press `m` to bookmark John 3:16. In a later session, press `M`, select the bookmark, and press Enter to return. Press `?` for the key reference and `q` to quit the reader.
 
 Import a second local file under its own ID and enter `:versions ASV,KJV` to compare the same numeric reference. **|** switches between stacked and column layouts. **D** marks wording changes relative to the first edition. Missing verses are labeled individually. A matching numeric reference can correspond to different material across versifications.
+
+## Take personal notes
+
+With a verse selected in the reader, press Space to open its personal note in Vim. Write below the verse and save with `:wq`. Pressing Space on the same verse in the same edition reopens the saved file. An asterisk marks verses with personal notes. Notes live in `~/.local/share/bvim/library.db.notes/` by default. A custom library uses a directory named after its database file with `.notes` appended.
+
+## Read study notes
+
+In the Study panel, use `j` / `k` or the arrow keys to move through wrapped lines, `Ctrl-D` / `Ctrl-U` for half pages, and Page Down / Page Up for full pages. Use `gg` / `G` to jump to the start or end. Use `w` / `b` to highlight the next or previous word, including across lines. Prefix a motion with a count to repeat it. Enter opens the linked verses or original-language entry for the current line. Press `/` to browse the Scripture references cited in the current note. Escape from the results returns to the same place in the notes.
 
 ## Study a verse in Greek or Hebrew
 
@@ -49,7 +57,7 @@ bvim occurrences G3056 --in John --count
 bvim morph N-NSM --in NT
 ```
 
-In the reader, press **L** at a verse. Move with **j/k** or **w/b**, press **Enter** for the selected token’s dictionary record, or **o** for occurrences of its lemma. **i** toggles interlinear display and **/** filters the verse. **Esc** steps back. Opening an occurrence records a normal jump, so **Ctrl-O** returns to the starting passage. The optional `macula-sblgnt` resource adds a second Greek edition. Use **Tab** inside the pane to switch source editions.
+In the reader, press **L** at a verse. Move with **j/k**, **w/b**, or **Up/Down**. **Home/End** go to the first or last row and **Page Up/Down** move a page. **Enter**, **l**, or **Right** opens a definition or the selected occurrence passage. Press **o** from the word list or a definition to browse that lemma’s occurrences with a translation preview for the selected row. **Esc**, **h**, or **Left** returns to the previous pane. **i** toggles interlinear display and **/** filters the verse. After opening an occurrence, use **n/N** to cycle through matching verses and see your result number, **o** to reopen the occurrence list at the last result visited, **R** to view the matching passages, or **Ctrl-O** to go back through the jump history. The optional `macula-sblgnt` resource adds a second Greek edition. Use **Tab** inside the pane to switch source editions.
 
 Genesis 1:1 has seven written words and eleven analysis rows in MACULA WLC. The first row is the prefix בְּ and the second is רֵאשִׁ֖ית. The JSONL fields `position` and `word_position` expose both levels. Instructions for alignments, source-specific morphology, licensing and maintenance are in the [lexical study guide](docs/lexical.md).
 
@@ -63,7 +71,8 @@ Genesis 1:1 has seven written words and eleven analysis rows in MACULA WLC. The 
 | `bvim compare REF --versions A,B,C [--diff]` | Compare the union of references. Diff output marks deletions as `[-…-]` and additions as `[+…+]`. |
 | `bvim search QUERY [-V A,B] [--in SCOPE] [--limit N]` | One row per verse/edition. Add `--count` for total hits and distinct verses across all results. FTS accepts `--sort exact\|reference\|relevance`. |
 | `bvim search QUERY --mode regex\|glob\|fuzzy [--tolerance N]` | Explicit pattern scans within the selected corpus. |
-| `bvim setup` | Install translations and optional study resources interactively. |
+| `bvim setup` | Install translations and optional study resources, or open Import / Export. |
+| `bvim bundle export FILE`, `bvim bundle import FILE` | Transfer full libraries, personal notes and bookmarks, or resources. |
 | `bvim import FILE --name ID [--source SOURCE] [--license TERMS] [--versification SCHEME] [--replace]` | Validate and install a local edition or atomically update it. |
 | `bvim versions`, `bvim use ID`, `bvim remove ID` | List metadata, select the default, uninstall an edition and its dependent marks/links. |
 | `bvim export ID > edition.txt` | Recreate the imported UTF-8 file in source order. |
@@ -101,11 +110,13 @@ Plain searches include partial matches. A plain word of three or more letters ca
 
 Token search uses SQLite FTS5 unicode61. Double quotes delimit a token phrase (case and punctuation can normalize). Uppercase AND, OR, binary NOT, parentheses, trailing prefix stars and FTS5 NEAR groups are supported. NEAR measures intervening tokens and permits either order. `--in` accepts OT, NT, or a semicolon-separated union of references. The explicit regex mode searches verse text with Python’s case-insensitive regex engine. Glob mode matches a whole Unicode word with shell pattern syntax. Fuzzy mode compares a single word using Levenshtein distance 0–3. These three CLI modes scan the chosen range. [FTS5 query syntax](https://sqlite.org/fts5.html#full_text_query_syntax)
 
+Verse search ignores Greek diacritics, including smooth and rough breathing marks. For example, `ο λογος` can match `ὁ λόγος`. Results and highlights preserve the edition’s spelling.
+
 ### Search in the reader
 
-1. Press `/` to edit the previous query. Ctrl-U clears the line for a fresh search and Ctrl-W deletes the preceding word. Up or Ctrl-P recalls older queries. Down or Ctrl-N recalls newer queries. The last 100 distinct submitted queries persist across sessions.
+1. Press `/` to start a blank search. From an opened search hit, press `/` to return to its results and press it again to edit the query. Ctrl-U clears the line and Ctrl-W deletes the preceding word. Up or Ctrl-P recalls older queries. Down or Ctrl-N recalls newer queries. The last 100 distinct submitted queries persist across sessions.
 2. Type a word, phrase, or reference list. For an exact phrase, include straight double quotes, as in `"eternal life"`. The preview shows up to 101 rows. The header counts hits across all matching editions and counts each verse reference once. Repeated highlighted regions in a verse count separately. Overlapping FTS matches share one region.
-3. Press Enter to focus the full results list. Use `j`/`k` with optional counts, `gg`/`G` for first or last, and Ctrl-D/U or Ctrl-F/B to page. `u` and Ctrl-R undo and redo selection changes. Press Enter again to open the verse, or Esc to return to the passage you were reading.
+3. Press Enter to focus the full results list. In both the preview and the full list, the selected result shows its line number, and nearby results show their distance from it. Use `j`/`k` with optional counts, `gg`/`G` for first or last, and Ctrl-D/U or Ctrl-F/B to page. `u` and Ctrl-R undo and redo selection changes. Press Enter again to open the verse, or press `q`, `/`, or Esc to edit the query. Esc from the prompt returns to the passage.
 4. In the reader, use `n` and `N` to visit the next or previous matching row. Press `R` to reopen the list. Matching text stays underlined and appears yellow on color terminals.
 
 ### Reader keys
@@ -117,30 +128,44 @@ Token search uses SQLite FTS5 unicode61. Double quotes delimit a token phrase (c
 | gg / G, 16G | Edition start / end, or verse 16 in this chapter. |
 | Ctrl-D / U, Ctrl-F / B (all with Ctrl) | Half / full screen in visible verse units. |
 | J / K | Scroll within a long wrapped verse. |
-| : | Reference or command. Up or Ctrl-P recalls older commands, and Down or Ctrl-N recalls newer ones. The last 100 distinct submitted commands persist across sessions. Ctrl-W deletes the preceding word and Ctrl-U clears the line. Ctrl-F and Ctrl-B choose a suggested completion, Tab inserts it, and Enter executes. |
-| / | Edit the last query. Up and Down recall search history. Ctrl-F and Ctrl-B move the preview. Enter focuses the list, and a second Enter opens the verse. Esc retains the draft for this session. |
+| : | Reference or command. Up or Ctrl-P recalls older commands, and Down or Ctrl-N recalls newer ones. The last 100 distinct submitted commands persist across sessions. Ctrl-W deletes the preceding word and Ctrl-U clears the line. Matching completions appear faintly as you type, with recently used commands first. Tab cycles inline matches or inserts a single suggestion. Ctrl-F and Ctrl-B cycle all suggestions. Enter runs the command with its inline completion. |
+| / | Start a blank search or return to the list from an opened search hit. In the list, press / again to edit the query. Up and Down recall search history. Ctrl-F and Ctrl-B move the preview. Enter focuses the list, and a second Enter opens the verse. Esc cancels the prompt. |
 | n / N, R | Next / previous accepted search hit (counts supported), reopen full result list. In a list j/k or arrows move, Enter opens. |
+| v, Space, y in results | Press v and move to select a range. Space marks or unmarks the focused row, or marks the active range. Press y to copy selected results in list order with references and edition IDs, or to copy the focused result. Esc clears the selection. |
+| `:his`, `:hist`, `:history` | Browse navigation jumps with UTC timestamps. Move with j/k or the arrow keys and press Enter to return to a location. |
 | Ctrl-O / Ctrl-I | Back / forward across jumps. Tab also sends Ctrl-I in a terminal. Ordinary j/k motion adds no jumps. |
 | `u` / Ctrl-R | Undo / redo cursor movement, including ordinary verse motions and jumps. A counted motion is one step. A new move after undo clears redo. |
-| m followed by a letter, ' followed by that letter | Set / recall persistent verse mark. |
+| `m` | Add or remove the current verse's bookmark. Bookmarked verse numbers are underlined. |
+| `M` | Browse bookmarks oldest first with UTC timestamps. Move with j/k or the arrow keys, press Enter to jump, or Esc to close. After jumping, use n/N to cycle forward or backward through bookmarks. |
+| Space | Open the current verse's personal note in Vim. |
+| `'a` | Recall an existing named mark by letter. |
 | v, y | Start/end verse selection, copy with references and edition IDs. Uses pbcopy, wl-copy or xclip. |
 | `e` | Open an editable copy of the current verse, visual selection, or focused search result in Vim. Save with `:wq` to keep the edited text. Files are stored in the `edits/` directory beside the active library. |
 | w / b, Enter | Move the cyan word highlight forward / backward in the first edition. Verse motions keep the same word number, using the last word of a shorter verse until the preferred position is available again. Enter inspects annotations at that exact token. Search matches within the selected word keep their underline. Enter without a word shows passage-linked entries. |
 | `:scope REF`, `:sc REF` | Limit text searches and concordance results. Use `.` for the current book and `..` for the current chapter. Both commands also work inside the lexical concordance. Omit the argument to clear the limit. |
 | `:sort relevance`, `:sort reference` | Order text searches by relevance or canonical reference. |
-| `:theme` / `:th` | Choose high-contrast, light, terminal, or monochrome colors. Use j/k or the arrows and Enter to apply. The default uses light text on black. bvim saves your choice for future sessions. |
+| `:theme` / `:th` | Choose high-contrast, light, terminal, monochrome, or colorful. Use j/k or the arrows and Enter to apply. The default uses light text on black. bvim saves your choice for future sessions. |
 | L | Analyze the original-language verse locally. Use ? inside the pane for its controls. |
+| `:show` | Open the current verse in Show Words. Copies the reference when clipboard access is available. |
 | `:lex` / `:lexicon` | Open the current verse’s lexicon on Bible Hub. |
 | `:par` / `:parallel` | Open the current verse’s parallel translations on Bible Hub. |
 | :lookup TERM, :occ TERM | Show lexical/dictionary entries or browse linked verses. Enter on an entry opens that resource’s linked verses. |
+| `:import`, `:export` | Open the bundle import or export menu. |
+| `:versions`, `:v` | Browse installed editions. Move with j/k or the arrow keys, press Enter to switch, or Esc to close. |
 | :use ID, :versions A,B | Switch edition or synchronize a comparison at the cursor. |
+| `V` | Cycle installed translations alphabetically, skipping editions without the current verse. |
 | #, H, z | Toggle verse numbers, book and chapter headings and expanded spacing. |
 | vertical bar, D | Toggle column layout or wording differences. Narrow columns fall back to stacking. |
-| ?, Esc, q | Open help, cancel or close, or quit. In help, use j/k to scroll and [ / ] to jump between normal shortcuts, prompt controls, and colon commands. |
+| `Q` | Quit from any reader panel. In text prompts, Q enters the letter. |
+| ?, `:help`, Esc, q | Open help, cancel or close, or quit. In help, use j/k to scroll and [ / ] to jump between shortcuts, prompt controls, colon commands, and common workflows. |
 
 On exit, bvim saves up to 100 positions in each back, forward, undo, and redo list. Launch without a reference to resume the saved cursor and its history. Launching at a different passage counts as a new jump.
 
 The reader allows 10 ms for the remaining bytes of an arrow or function key after Escape. Set `ESCDELAY` (milliseconds) to override this on slower connections.
+
+## Import and export
+
+Press `b` in `bvim setup` for **Import / Export**, or enter `:import` or `:export` from the reader. A full bundle restores to a new library file. Personal and resource bundles merge into the current library. [Bundle commands and conflict handling](docs/data.md#portable-library-bundles)
 
 ## Storage, data and verification
 

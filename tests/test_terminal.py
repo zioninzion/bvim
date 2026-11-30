@@ -22,7 +22,7 @@ class TerminalTest(unittest.TestCase):
             db = library.connect(path)
             self.addCleanup(db.close)
             source = Path(d) / "sample"
-            source.write_text("Gen. 1:1 start\nJohn 3:16 needle")
+            source.write_text("Gen. 1:1 start\nGen. 1:5 next occurrence\nJohn 3:16 needle")
             library.install(db, source, "T")
             corpus = "macula-hebrew"
             fixture = Path(__file__).parent / "fixtures" / "lexical" / (corpus + ".tsv")
@@ -38,8 +38,7 @@ class TerminalTest(unittest.TestCase):
             p = subprocess.Popen(
                 [
                     sys.executable,
-                    str(Path(__file__).resolve().parents[1] / "ui.py"),
-                    "tui",
+                    str(Path(__file__).resolve().parents[1] / "bvim"),
                 ],
                 env=env,
                 stdin=slave,
@@ -71,8 +70,28 @@ class TerminalTest(unittest.TestCase):
             wait_for(b"o010010010012")
             os.write(master, b"\x1b")
             wait_for(b"j/k word")
+            os.write(master, b"4Glo")
+            wait_for(b"1/3")
+            os.write(master, b"?")
+            wait_for(b"w/b or Up/Down")
+            os.write(master, b"h")
+            wait_for(b"1/3")
+            os.write(master, b"jl")
+            wait_for(b"next occurrence")
+            os.write(master, b"n")
+            wait_for(b"1/2")
+            os.write(master, b"N")
+            wait_for(b"next occurrence")
+            os.write(master, b"o")
+            wait_for(b"2/3")
             os.write(master, b"\x1b")
-            wait_for(b"NORMAL")
+            wait_for(b"? help")
+            os.write(master, b"n")
+            wait_for(b"1/2")
+            os.write(master, b"R")
+            wait_for(b"Enter open")
+            os.write(master, b"\x1b")
+            wait_for(b"? help")
             os.write(master, b"/")
             wait_for(b"SEARCH")
             started = time.monotonic()
@@ -82,9 +101,9 @@ class TerminalTest(unittest.TestCase):
                 time.monotonic() - started, 0.25, "Standalone Escape was delayed"
             )
 
-            os.write(master, b"\x1bOB")  # Down in xterm application cursor mode.
+            os.write(master, b"2\x1bOB")  # Down in xterm application cursor mode.
             wait_for(b"John 3:16")
-            os.write(master, b"k")
+            os.write(master, b"2k")
             wait_for(b"Genesis 1:1")
 
             output = b""

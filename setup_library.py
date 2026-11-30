@@ -1,13 +1,15 @@
-"""Interactive setup and installer for pinned thiagobodruk/bible editions."""
+"""Interactive setup and installer for pinned Bible editions."""
 
 import hashlib
 import re
 import tempfile
 import xml.etree.ElementTree as ET
 from fnmatch import fnmatchcase
+from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple, Optional
 from urllib.request import urlopen
+from zipfile import BadZipFile, ZipFile
 
 import lexdata
 import library
@@ -15,6 +17,13 @@ from refs import names
 
 REVISION = "4c8b8a4a7bd75fee381e1b55523b152191d6a1a5"
 UPSTREAM = f"https://raw.githubusercontent.com/thiagobodruk/bible/{REVISION}/xml"
+OSHB_RELEASE = "OSHB-v.2.2"
+OSHB_BOOKS = """
+Gen Exod Lev Num Deut Josh Judg Ruth 1Sam 2Sam 1Kgs 2Kgs 1Chr 2Chr Ezra Neh Esth
+Job Ps Prov Eccl Song Isa Jer Lam Ezek Dan Hos Joel Amos Obad Jonah Mic Nah Hab
+Zeph Hag Zech Mal
+""".split()
+OSIS = "{http://www.bibletechnologies.net/2003/OSIS/namespace}"
 
 # The collection uses stable Portuguese abbreviations in every language.
 BOOK_IDS = dict(
@@ -32,10 +41,13 @@ class Translation(NamedTuple):
     filename: str
     digest: str
     rights: str
+    download_url: str = ""
+    versification: str = ""
+    format: str = "bible-xml"
 
     @property
     def url(self):
-        return f"{UPSTREAM}/{self.filename}.xml"
+        return self.download_url or f"{UPSTREAM}/{self.filename}.xml"
 
 
 TRANSLATIONS = {
@@ -74,6 +86,27 @@ TRANSLATIONS = {
         "en_ylt98",
         "d73499cfd0264d8a5ed5dbec1870a08de986a399eccee18f18048007921fc065",
         "Public domain · https://ebible.org/engylt/copyright.htm",
+    ),
+    "OSHB": Translation(
+        "Open Scriptures Hebrew Bible (Westminster Leningrad Codex)",
+        OSHB_RELEASE,
+        "02f8711a4bd6ee322e7009beae158a51a63ca61ec4e90250ae261149c616c399",
+        "Public domain (WLC text) · Open Scriptures Hebrew Bible · https://github.com/openscriptures/morphhb",
+        download_url=f"https://github.com/openscriptures/morphhb/releases/download/v.2.2/{OSHB_RELEASE}.zip",
+        versification="wlc:masoretic",
+        format="osis-zip",
+    ),
+    "NESTLE1904": Translation(
+        "Nestle 1904 Greek New Testament",
+        "nestle1904",
+        "b8d3b364a75d2c36211d08c544dd33e81964cd01e2d8a42fa7482b207bf9711a",
+        "Public domain (1904 text) · Eberhard Nestle · Digital edition formatted by James Tauber",
+        download_url=(
+            "https://raw.githubusercontent.com/jtauber/gnt-texts/"
+            "f4f29f0b04dab49b5e60dab1661911ce4707c8a7/nestle1904.txt"
+        ),
+        versification="nestle:1904",
+        format="greek-learner-text",
     ),
 }
 
@@ -134,6 +167,62 @@ def verse_lines(data):
         raise ValueError("Expected all 66 canonical books in the downloaded edition")
 
 
+def oshb_verse_lines(data):
+    """Extract the written WLC text from the pinned release's OSIS books."""
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            for number, code in enumerate(OSHB_BOOKS, 1):
+                path = f"{OSHB_RELEASE}/{code}.xml"
+                with archive.open(path) as document:
+                    root = ET.parse(document).getroot()
+                verses = root.findall(
+                    f".//{OSIS}div[@type='book']/{OSIS}chapter/{OSIS}verse"
+                )
+                if not verses:
+                    raise ValueError(f"No OSHB verses in {path}")
+                for verse in verses:
+                    ref = verse.get("osisID", "")
+                    match = re.fullmatch(rf"{code}\.([0-9]+)\.([0-9]+)", ref)
+                    if match is None:
+                        raise ValueError(f"Invalid OSHB verse {ref!r} in {path}")
+                    text = []
+                    separator = ""
+                    for element in verse:
+                        if element.tag == f"{OSIS}w":
+                            word = "".join(element.itertext()).replace("/", "")
+                            text.extend((separator, word))
+                            separator = " "
+                        elif element.tag == f"{OSIS}seg":
+                            segment = element.text or ""
+                            kind = element.get("type")
+                            if kind in ("x-maqqef", "x-sof-pasuq"):
+                                text.append(segment)
+                                separator = "" if kind == "x-maqqef" else " "
+                            else:
+                                text.extend((separator, segment))
+                                separator = " "
+                    chapter, verse_number = match.groups()
+                    yield f"{names[number]} {chapter}:{verse_number} {''.join(text)}\n"
+    except (BadZipFile, ET.ParseError, KeyError) as error:
+        raise ValueError(f"Invalid OSHB archive: {error}") from error
+
+
+def nestle_verse_lines(data):
+    """Convert Greek Learner Texts NT book numbers to canonical book names."""
+    seen = set()
+    for line_number, line in enumerate(data.decode("utf-8").splitlines(), 1):
+        match = re.fullmatch(r"([0-9]{2})\.([0-9]{2,3})\.([0-9]{2,3}) (\S.*)", line)
+        if match is None:
+            raise ValueError(f"Invalid Nestle verse on line {line_number}")
+        book, chapter, verse = map(int, match.groups()[:3])
+        if not 1 <= book <= 27 or not chapter or not verse:
+            raise ValueError(f"Invalid Nestle reference on line {line_number}")
+        seen.add(book)
+        yield f"{names[book + 39]} {chapter}:{verse} {match[4]}\n"
+    if len(seen) != 27:
+        raise ValueError("Expected all 27 New Testament books in the Nestle edition")
+
+
 def install_translation(db, name, edition):
     with urlopen(edition.url, timeout=45) as response:
         data = response.read(8 * 1024 * 1024 + 1)
@@ -144,15 +233,20 @@ def install_translation(db, name, edition):
         raise ValueError(f"Download integrity check failed for {name}")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "verses.txt"
+        convert = {
+            "bible-xml": verse_lines,
+            "osis-zip": oshb_verse_lines,
+            "greek-learner-text": nestle_verse_lines,
+        }[edition.format]
         with path.open("w", encoding="utf-8", newline="\n") as stream:
-            stream.writelines(verse_lines(data))
+            stream.writelines(convert(data))
         return library.install(
             db,
             path,
             name,
             source=edition.url,
             license=edition.rights,
-            versification=f"thiagobodruk:{edition.filename}",
+            versification=edition.versification or f"thiagobodruk:{edition.filename}",
         )
 
 
@@ -268,7 +362,7 @@ def run(db):
     """Offer explicitly selected installs. Return whether the user finished setup."""
     print("\nbvim library setup")
     print(
-        "Catalog downloads use thiagobodruk/bible verse numbering, which can differ from print editions."
+        "Catalog downloads keep their source verse numbering, which can differ across editions."
     )
     matching = None
     pending = {}
@@ -325,6 +419,7 @@ def run(db):
                 )
                 print(f"  {index}. {name} · {title}{suffix}")
             print("  l. Select local verse-per-line files")
+            print("  b. Import / Export bundles")
             if pending:
                 print("Selected: " + ", ".join(item.name for item in pending.values()))
                 print("  i. Install selections    c. Clear selections")
@@ -338,7 +433,7 @@ def run(db):
             )
             answer = (
                 input(
-                    "Numbers or ranges (e.g. 1-3,5), translation name, l for local file, "
+                    "Numbers or ranges (e.g. 1-3,5), translation name, l for local file, b for bundles, "
                     + enter_hint
                     + "or q to quit: "
                 )
@@ -369,6 +464,12 @@ def run(db):
                 continue
             if answer == "c":
                 pending.clear()
+                continue
+            if answer == "b":
+                from bundles import menu
+
+                menu(db)
+                matching = None
                 continue
             if answer == "l":
                 queue_local_imports(pending, installed_editions)

@@ -10,17 +10,25 @@ from refs import label, scope_reference
 from themes import ThemeStyles
 
 ENTER = ("\n", "\r", "KEY_ENTER")
+OPEN = (*ENTER, "l", "KEY_RIGHT")
+BACK = ("\x1b", "q", "h", "KEY_LEFT")
+MOTIONS = {"w": "j", "b": "k"}
 HELP = [
-    "j/k or w/b  next/previous token",
+    "j/k, w/b or Up/Down  move",
+    "Home/End  first/last; PgUp/PgDn  page",
     "Counts, gg/G, Ctrl-D/U, Ctrl-F/B, u/Ctrl-R  navigate lists",
     "i  compact / interlinear; Tab  cycle installed source editions",
-    "Enter  full lexical record; j/k scroll",
-    "o  occurrences of this exact source lemma",
+    "Enter/l/Right  definition or open passage",
+    "o  occurrences from words or definition",
     ":sc or :scope REF  limit concordance (. book, .. chapter, bare clears)",
     "/  filter this verse by word, lemma, grammar, gloss or definition",
     "Enter  keep filter; / then Ctrl-U Enter  clear",
-    "Esc  back; ?  this help",
+    "Esc/q/h/Left  back; ?  this help; Q  quit the reader",
 ]
+
+
+class QuitReader(Exception):
+    """Signal that the user requested to quit from the lexical overlay."""
 
 
 def fit_row(text, limit):
@@ -47,6 +55,9 @@ def show(
     scope=None,
     set_scope=None,
     palette=ThemeStyles(),
+    resume=None,
+    resume_position=None,
+    preview=None,
 ):
     coverage = db.execute(
         """SELECT count(DISTINCT a.position) FROM lex_alignments a
@@ -63,6 +74,8 @@ def show(
         raise ValueError(lexical.missing_verse(db, k))
     sources = list(dict.fromkeys(t["source"] for t in all_tokens))
     selected = aligned[0] if aligned else sources[0]
+    if resume is not None:
+        selected = resume.source
 
     def select(source):
         tokens = [t for t in all_tokens if t["source"] == source]
@@ -98,7 +111,29 @@ def show(
     at = 0
     word_navigation = ListNavigation()
     pane_navigation = ListNavigation()
+    parents = []
     cache = {}
+
+    def open_pane(next_mode, position=0):
+        nonlocal mode, at, pane_navigation
+        parents.append((mode, at, pane_navigation))
+        mode, at, pane_navigation = next_mode, position, ListNavigation()
+
+    def open_occurrences(token):
+        nonlocal occurrence_rows
+        occurrence_rows = lexical.LemmaHits(db, token["source"], token["lemma"], scope)
+        open_pane("occurrences", occurrence_rows.index_at(k, token["position"]))
+
+    if resume is not None:
+        mode, occurrence_rows, scope = "occurrences", resume, resume.scope
+        at = (
+            resume.verse_index(k)
+            if resume_position is None
+            else resume.index_at(k, resume_position)
+        )
+        position = resume.window(at, 1)[0]["position"]
+        pos = next(i for i, token in enumerate(tokens) if token["position"] == position)
+
     while True:
         h, w = win.getmaxyx()
         if (h, w) != cache.get("size"):
@@ -116,7 +151,7 @@ def show(
             0,
             f"LEX  {label(k)}  {title}  ·  {mode}"
             + ("  Tab source" if len(sources) > 1 else ""),
-            curses.A_BOLD,
+            curses.A_BOLD | palette.status,
         )
         page = max(1, h - 3)
         if mode in ("words", "filter"):
@@ -126,7 +161,7 @@ def show(
                 put(
                     1,
                     f"  #  {'Original':16}{'Translit.':14}{'Strong':11}Morph    Gloss",
-                    curses.A_BOLD,
+                    curses.A_BOLD | palette.heading,
                 )
             page = max(1, (h - 4 - header) // step)
             start = max(0, min(pos - page // 2, len(words) - page))
@@ -196,7 +231,11 @@ def show(
                 put(j + 1, item, curses.A_REVERSE if at == start + j else 0)
             footer = f"{at + 1 if lines else 0}/{len(lines)}"
             if mode == "occurrences":
-                footer += f"  Scope {scope or 'all books'}  :scope  Enter open"
+                if preview is not None and window and h >= 4:
+                    put(h - 2, preview(window[at - start]["k"]), palette.heading)
+                footer += f"  Scope {scope or 'all books'}  Enter open  Esc back"
+            elif mode == "detail":
+                footer += "  o occurrences  Esc back"
             else:
                 footer += "  j/k move  Esc back"
             put(h - 1, footer)
@@ -210,6 +249,8 @@ def show(
                 continue
             try:
                 text, attr = value
+                if y == h - 1:
+                    attr |= palette.footer
                 # Clear the old row including the tail of a longer previous selection.
                 padded = fit_row(text, max(0, w - 1))
                 win.addnstr(y, 0, padded, len(padded), palette.row(attr))
@@ -220,6 +261,8 @@ def show(
         key = win.get_wch()
         if isinstance(key, int):
             key = curses.keyname(key).decode()
+        if key == "Q" and command is None and mode != "filter":
+            raise QuitReader
         if key == "KEY_RESIZE":
             continue
         notice = ""
@@ -240,7 +283,7 @@ def show(
                     continue
                 if set_scope is not None:
                     set_scope(value)
-                occurrence_rows, scope, at = hits, value, 0
+                occurrence_rows, scope, at = hits, value, hits.index_at(k, t["position"])
                 pane_navigation = ListNavigation()
             elif key == "\x15":
                 command = ""
@@ -274,27 +317,34 @@ def show(
             words = [i for i, doc in enumerate(search) if lexical.fold(query) in doc]
             pos = 0
         elif mode != "words":
-            motion = {"w": "j", "b": "k"}.get(key, key)
+            motion = MOTIONS.get(key, key)
             position = pane_navigation.move(motion, at, len(lines), page)
             if position is not None:
                 at = position
-            elif key in ("\x1b", "q") or (mode == "help" and key == "?"):
-                mode = "words"
+            elif key in BACK or (mode == "help" and key == "?"):
+                if not parents:
+                    return None
+                mode, at, pane_navigation = parents.pop()
+            elif key == "?":
+                open_pane("help")
+            elif key == "o" and mode == "detail":
+                open_occurrences(t)
             elif key == ":" and mode == "occurrences":
                 command = ""
-            elif key in ENTER and mode == "occurrences" and occurrence_rows:
-                target = occurrence_rows.window(at, 1)[0]["k"]
+            elif key in OPEN and mode == "occurrences" and occurrence_rows:
+                hit = occurrence_rows.window(at, 1)[0]
+                target = hit["k"]
                 if available is not None:
                     i = bisect_left(available, target)
                     if i == len(available) or available[i] != target:
                         notice = f"{label(target)} absent in selected translations · Esc back"
                         continue
-                return target
-        elif key in ("\x1b", "q"):
+                return hit, occurrence_rows
+        elif key in BACK:
             return None
         elif (
             position := word_navigation.move(
-                {"w": "j", "b": "k"}.get(key, key), pos, len(words), page
+                MOTIONS.get(key, key), pos, len(words), page
             )
         ) is not None:
             pos = position
@@ -309,18 +359,14 @@ def show(
         elif key == "i":
             interlinear = not interlinear
         elif key == "?":
-            mode, at = "help", 0
-            pane_navigation = ListNavigation()
-        elif t and key in ENTER:
+            open_pane("help")
+        elif t and key in OPEN:
             from lexcli import word_lines
 
             detail = [
                 f"{t['source_reference']} · {t['token_id']} · written word {t['word_position']}",
                 *word_lines(t),
             ]
-            mode, at = "detail", 0
-            pane_navigation = ListNavigation()
+            open_pane("detail")
         elif t and key == "o":
-            occurrence_rows = lexical.LemmaHits(db, t["source"], t["lemma"], scope)
-            mode, at = "occurrences", 0
-            pane_navigation = ListNavigation()
+            open_occurrences(t)
