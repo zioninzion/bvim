@@ -2,18 +2,55 @@
 
 An offline Bible reader for the terminal. Open a passage, follow indexed search hits, compare editions, and return to your original verse using one jump history.
 
-## Start reading
+## Quick start
 
-Use Python 3.9 or newer with curses and SQLite FTS5 on macOS or Linux. From the project directory, add the executable to your shell’s path and launch it. There are no Python package dependencies.
+![Terminal demo of cloning bvim, installing ASV, opening John 3:16–18, and searching for eternal life](docs/quickstart.gif)
+
+### 1. Install bvim
+
+Use Git and Python 3.9 or newer with curses and SQLite FTS5 on macOS or Linux. There are no Python package dependencies. Paste these commands into your terminal.
 
 ```sh
+git clone https://github.com/zioninzion/bvim.git
+cd bvim
 export PATH="$PWD:$PATH"
+```
+
+If you already cloned the repo, run the `export` command from its directory. It adds `bvim` to the current shell's PATH. In a new terminal, return to the repo and run it again, or use `./bvim` from the repo directory.
+
+### 2. Install a translation
+
+```sh
 bvim
 ```
 
-On the first interactive launch of an empty library, choose a translation by number, or type its abbreviation or name to filter the list. Enter several numbers together, such as `1,5,6`, or an inclusive range like `1-11`, or build a selection across searches. Press `i` to install the selected translations and study resources, then Enter to open the reader. Press `l` to select local verse-per-line files. Enter a path, a glob such as `*.txt`, or a regex such as `re:^(KJV|YLT)\.txt$`. Patterns match filenames in the current directory. A blank entry lists `.txt` files for selection by number or range. The filename stem becomes the translation ID, with spaces and other unsupported characters replaced by underscores. Run `bvim setup` to reopen the installer later. Catalog items download when you start installation and are available offline after installation.
+On first launch, type `1` and press Enter to select ASV. Type `i` and press Enter to download and install it. When the menu returns, press Enter to open the reader. The installed translation is available offline.
+
+### 3. Read and search
+
+Move by verse with `j` and `k`, open help with `?`, or quit with `q`. Back at the shell, paste either command to open a passage or browse search hits.
+
+```sh
+bvim 'John 3:16-18'
+```
+
+```sh
+bvim eternal life
+```
+
+In the reader, press `/`, type a query, and press Enter to focus the results. Press Enter again to open the selected verse. Use `n` and `N` for the next and previous hit, or Ctrl-O to jump back.
+
+### More setup options
+
+```sh
+bvim setup
+```
+
+Choose a translation by number, or type its abbreviation or name to filter the list. Enter several numbers together, such as `1,5,6`, or an inclusive range like `1-11`, or build a selection across searches. Type `i` and press Enter to install the selected translations and study resources. Press `l` to select local verse-per-line files. Enter a path, a glob such as `*.txt`, or a regex such as `re:^(KJV|YLT)\.txt$`. Patterns match filenames in the current directory. A blank entry lists `.txt` files for selection by number or range. The filename stem becomes the translation ID, with spaces and other unsupported characters replaced by underscores.
 
 The default menu offers ASV, WEB, BSB, KJV, Darby and YLT from a pinned [thiagobodruk/bible snapshot](https://github.com/thiagobodruk/bible/tree/4c8b8a4a7bd75fee381e1b55523b152191d6a1a5). Select **OSHB** for the pointed Hebrew and Aramaic text of the Westminster Leningrad Codex. After installation, open it with `bvim tui Genesis 1:1 -V OSHB`. Select **NESTLE1904** for Eberhard Nestle’s Greek New Testament. After installation, open it with `bvim tui John 1:1 -V NESTLE1904`. Catalog editions preserve their source verse numbering. Search by abbreviation or name to find other upstream editions, such as ESV or NIV, and import them from a local file. [Import formats and source details](docs/data.md)
+
+### More ways to open the reader
 
 | Run in a terminal | What opens |
 |---|---|
