@@ -48,7 +48,10 @@ def parser():
     bundle = sub.add_parser("bundle", help="import or export portable library bundles")
     actions = bundle.add_subparsers(dest="action", required=True)
     writer = actions.add_parser("export")
-    writer.add_argument("file", type=Path)
+    writer.add_argument(
+        "file", nargs="?", type=Path,
+        help="ZIP path (default: dated name in the current directory)",
+    )
     writer.add_argument("--scope", choices=("full", "personal", "resources"), default="full")
     writer.add_argument("--select", action="append", default=[], metavar="RESOURCE")
     loader = actions.add_parser("import")

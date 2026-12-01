@@ -41,11 +41,12 @@ Morphological codes are case-sensitive. Category names are case-insensitive whol
 | `2j`, `gg` / `G`, Ctrl-D/U, Ctrl-F/B | Use counted motions, jump to the first or last row, or page through tokens, definitions, and occurrences. |
 | `u` / Ctrl-R | Undo or redo selection changes in the current list. |
 | Enter | Inspect the token ID, written-word number, parsing and dictionary entries. j/k scroll. |
-| o | Browse occurrences of this exact accented lemma in the selected edition. Enter opens the numeric reference in the reader. Ctrl-O returns. |
+| o | Browse occurrences of this exact accented lemma in the selected edition. Enter opens the numeric reference in the reader. |
+| Ctrl-O / Ctrl-I | Go back or forward through pane and passage jumps and restore the focused row. |
 | `:scope REF`, `:sc REF` | Limit the occurrence list by testament, book, or passage. Use `.` for the book of the analyzed verse and `..` for its chapter. The reader shares this scope. Omit REF to clear it. |
 | / | Filter the cached verse by spelling, transliteration, lemma, gloss, grammar, Strong’s or definition. Enter accepts. Esc restores the previous filter. Ctrl-W deletes a word and Ctrl-U clears the prompt. |
 | i | Switch between a compact table and three rows per token for surface, transliteration and gloss. Short windows use the compact view. |
-| Tab | Cycle installed editions with data for this verse. Each edition retains its token numbering. |
+| s | Cycle installed editions with data for this verse. Each edition retains its token numbering. |
 | ?, Esc | Open contextual help or return one level. |
 
 The Greek transliteration is a generated, lowercase orthographic aid. It preserves vowel length for eta/omega and represents rough breathing and iota subscript. Hebrew transliteration comes from MACULA. Hebrew prefixes, suffixes and implicit morphemes have independent source IDs. Multiple rows can belong to the same written word. Empty surfaces are displayed as `[implicit]`. Hebrew strings remain in logical Unicode order, with vowel points and cantillation intact. Terminal font and bidirectional support affect their appearance.

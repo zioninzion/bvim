@@ -13,6 +13,7 @@ from unittest.mock import DEFAULT, patch
 
 import library
 import study
+from bundles import note_file
 from reader import State, interact
 from refs import book, bounds, label, note_reference_query, search_ranges
 
@@ -42,6 +43,9 @@ class Screen:
         self.rows.clear()
 
     def refresh(self):
+        pass
+
+    def clearok(self, flag):
         pass
 
 
@@ -107,6 +111,34 @@ class ReaderTest(unittest.TestCase):
         self.assertTrue(any(line == "second" for _, _, line, _ in screen.paint))
         self.assertTrue(any(line == "finish" for _, _, line, _ in screen.paint))
 
+    def test_study_note_brackets_jump_between_entries(self):
+        state = State(self.db, ["A"], "Jn 3:16")
+        screen = Screen("\n[j]u\x122]]3[[\x1bq", (5, 32))
+        entries = [
+            (term, "resource", "note", "opening\ncontinuation", "", "")
+            for term in ("one", "two", "three", "four")
+        ]
+        with patch("reader.study.annotations", return_value=entries), patch(
+            "reader.curses.curs_set"
+        ):
+            interact(screen, state)
+        selected = [
+            line
+            for y, _, line, attr in screen.paint
+            if 0 < y < 4 and attr & curses.A_REVERSE
+            and (line.startswith("note · ") or line == "continuation")
+        ]
+        self.assertEqual(
+            [
+                line.split()[2] if line.startswith("note · ") else line
+                for line in selected
+            ],
+            [
+                "one", "one", "continuation", "two", "continuation", "two",
+                "two", "four", "four", "four", "one", "one",
+            ],
+        )
+
     def test_search_references_in_current_study_note(self):
         query = note_reference_query("See Jn. 3:16, 17; 4:1 and 1 Cor. 13:1–3.")
         self.assertEqual(search_ranges(query), [
@@ -117,7 +149,6 @@ class ReaderTest(unittest.TestCase):
         state.set_hits(state.find("works"), query="works")
         original_hits = state.hits
         original_highlights = state.highlights
-        screen = Screen("\nG/\x1bqq", (8, 45))
         entries = [
             ("one", "resource", "note", "Genesis 1:1", "", ""),
             ("two", "resource", "note", "See John 3:16–17 and Jn. 4:1.", "", ""),
@@ -125,15 +156,26 @@ class ReaderTest(unittest.TestCase):
         with patch("reader.study.annotations", return_value=entries), patch(
             "reader.curses.curs_set"
         ):
-            interact(screen, state)
-            self.assertIs(state.hits, original_hits)
-            self.assertIs(state.highlights, original_highlights)
-            self.assertEqual(state.result_query, "works")
-            self.assertEqual(label(state.k), "Genesis 1:1")
+            for close in ("/", "\x1b"):
+                with self.subTest(close=close):
+                    screen = Screen(f"\n]w/j{close}qq", (8, 45))
+                    interact(screen, state)
+                    headers = [line for y, _, line, _ in screen.paint if y == 0]
+                    self.assertTrue(headers[4].startswith("NORMAL · RESULTS"))
+                    self.assertTrue(headers[5].startswith("NORMAL · RESULTS"))
+                    self.assertTrue(headers[6].startswith("STUDY  Genesis"))
+                    self.assertTrue(any(line == "[A] life and works" for line in screen.output))
+                    self.assertEqual(screen.output.count("note"), 2)
+                    self.assertTrue(
+                        any("/ or Esc back to note" in line for line in screen.output)
+                    )
+                    self.assertIs(state.hits, original_hits)
+                    self.assertIs(state.highlights, original_highlights)
+                    self.assertEqual(state.result_query, "works")
+                    self.assertEqual(label(state.k), "Genesis 1:1")
             interact(Screen("\nG/j\nq", (8, 45)), state)
         self.assertEqual([row[0] for row in state.hits], [43003016, 43003017, 43004001])
         self.assertEqual(state.k, 43003017)
-        self.assertTrue(any("RESULTS" in line for line in screen.output))
 
     def test_note_citations_skip_grouped_numbers_in_prose(self):
         query = note_reference_query(
@@ -143,6 +185,56 @@ class ReaderTest(unittest.TestCase):
             search_ranges(query),
             [(43003016, 43003016), (43003017, 43003017), (43003018, 43003018)],
         )
+
+    def test_jump_history_restores_study_note_and_citation_selection(self):
+        state = State(self.db, ["A"], "Gen 1:1")
+        entries = [
+            ("one", "resource", "note", "Genesis 1:1", "", ""),
+            ("two", "resource", "note", "See John 3:16–17.\n" + "wrapped " * 35 + "finish", "", ""),
+        ]
+        screen = Screen("w\n]Gb/j \n\x0f\x0f\t\tQ", (7, 40))
+        with patch("reader.study.annotations", return_value=entries), patch(
+            "reader.curses.curs_set"
+        ):
+            interact(screen, state)
+        frames = []
+        for row, column, line, attr in screen.paint:
+            if row == column == 0:
+                frames.append([])
+            frames[-1].append((row, column, line, attr))
+        self.assertTrue(frames[5][0][2].startswith("STUDY"))
+        self.assertTrue(any(line == "finish" for _, _, line, _ in frames[5]))
+        self.assertEqual(frames[5], frames[11])
+        self.assertTrue(frames[8][0][2].startswith("NORMAL · RESULTS"))
+        self.assertEqual(frames[8], frames[10])
+        self.assertEqual(frames[8], frames[12])
+        self.assertEqual(label(state.k), "John 3:17")
+
+    def test_search_same_chapter_citations_from_romans_study_note(self):
+        self.f.write_text(
+            "Romans 7:8 sin revived\nRomans 7:11 sin deceived me\n"
+            "Romans 7:17 sin dwells in me\nRomans 7:20 sin dwells in me\n"
+        )
+        library.install(self.db, self.f, "RCV")
+        state = State(self.db, ["RCV"], "Romans 7:8")
+        note = "This chapter, especially in this verse and in vv. 11, 17, 20."
+        screen = Screen("\n/j\nq", (8, 60))
+        with patch("reader.study.annotations", return_value=[
+            ("sin", "resource", "dictionary", note, "", "")
+        ]), patch("reader.curses.curs_set"):
+            interact(screen, state)
+        self.assertEqual([label(row[0]) for row in state.hits], [
+            "Romans 7:11", "Romans 7:17", "Romans 7:20",
+        ])
+        self.assertEqual(label(state.k), "Romans 7:17")
+
+    def test_note_citations_mix_full_and_same_chapter_references(self):
+        note = "See John 3:16, v. 11, and vv. 17–20."
+        self.assertEqual(search_ranges(note_reference_query(note)), [bounds("John 3:16")])
+        query = note_reference_query(note, bounds("Romans 7:8")[0])
+        self.assertEqual(search_ranges(query), [
+            bounds("John 3:16"), bounds("Romans 7:11"), bounds("Romans 7:17–20"),
+        ])
 
     def test_refs(self):
         for phrase in ("Jn3:16", "John 3:16", "jhn 3 : 16", "John 3 16"):
@@ -525,6 +617,127 @@ class ReaderTest(unittest.TestCase):
         clipboard.assert_called_once_with("1 Corinthians 14:26")
         self.assertEqual(label(state.k), "1 Corinthians 14:26")
 
+    def test_rec_prefers_holy_bible_and_jumps_within_chapter(self):
+        state = State(self.db, ["A"], "John 3:16")
+        with (
+            patch.object(curses, "curs_set"),
+            patch("sys.platform", "darwin"),
+            patch("subprocess.run") as launch,
+            patch("webbrowser.open_new_tab") as browser,
+        ):
+            interact(Screen(":re\nj:rec\nq", (16, 60)), state)
+        self.assertEqual(
+            [call.args[0] for call in launch.call_args_list],
+            [
+                ["open", "-a", "Holy Bible", "https://text.recoveryversion.bible/43_John_3.htm#Joh3-16"],
+                ["open", "-a", "Holy Bible", "https://text.recoveryversion.bible/55_2Timothy_3.htm#STi3-16"],
+                ["open", "-a", "Holy Bible", "https://text.recoveryversion.bible/43_John_3.htm#Joh3-17"],
+            ],
+        )
+        browser.assert_not_called()
+
+    def test_rec_falls_back_to_verse_requester(self):
+        for platform in ("darwin", "linux"):
+            with (
+                self.subTest(platform=platform),
+                patch.object(curses, "curs_set"),
+                patch("sys.platform", platform),
+                patch(
+                    "subprocess.run", side_effect=subprocess.CalledProcessError(1, "open")
+                ) as launch,
+                patch("webbrowser.open_new_tab", return_value=True) as browser,
+            ):
+                state = State(self.db, ["A"], "Genesis 1:1")
+                interact(Screen(":rec\nq", (16, 60)), state)
+                browser.assert_called_once_with(
+                    "https://text.recoveryversion.bible/list/?Genesis%201%3A1"
+                )
+                self.assertEqual(launch.call_count, int(platform == "darwin"))
+
+    def test_personal_notes_filter_preview_and_jump(self):
+        for reference, content in (
+            ("Genesis 1:1", "Life in context outside the scope"),
+            ("John 3:16", "John 3:16 [A] eternal life\n\nLook at life in\ncontext here"),
+            ("John 3:17", "John 3:17 [A] life and works\n\n"),
+        ):
+            path = note_file(self.path, "A", bounds(reference)[0])
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        state = State(self.db, ["A"], "Genesis 1:1")
+        screen = Screen(":notes John\n/LIFE IN CONTEXT\n\nq", (12, 70))
+        with patch.object(curses, "curs_set"):
+            interact(screen, state)
+        self.assertIn("context here", screen.output)
+        self.assertFalse(any("outside the scope" in line for line in screen.output))
+        self.assertFalse(any("John 3:17 [A]" in line for line in screen.output))
+        self.assertEqual(label(state.k), "John 3:16")
+
+    def test_personal_note_save_feedback_and_exact_command_after_browsing(self):
+        state = State(self.db, ["A"], "John 3:16")
+        path = note_file(self.path, "A", state.k)
+        saved = []
+
+        def vim(args, *, check):
+            self.assertEqual(args[:2], ["/usr/bin/vim", "+"])
+            self.assertEqual(Path(args[2]).resolve(), path.resolve())
+            self.assertEqual(path.read_text(encoding="utf-8"), "John 3:16 [A] eternal life\n\n")
+            if saved:
+                with path.open("a", encoding="utf-8") as file:
+                    file.write("A saved note\n")
+            saved.append(path)
+
+        screen = Screen(" :notes\n\x1b:note\n:notes\nQ", (12, 76))
+        with (
+            patch("shutil.which", return_value="/usr/bin/vim"),
+            patch("subprocess.run", side_effect=vim),
+            patch.multiple(
+                curses, curs_set=DEFAULT, def_prog_mode=DEFAULT,
+                endwin=DEFAULT, reset_prog_mode=DEFAULT,
+            ),
+        ):
+            interact(screen, state)
+        self.assertEqual(saved, [path, path])
+        self.assertTrue(any("No note text saved" in line for line in screen.output))
+        self.assertTrue(any("Personal note saved" in line for line in screen.output))
+        self.assertIn("A saved note", screen.output)
+
+    def test_verse_list_from_visual_and_marked_search_exports_in_chosen_order(self):
+        state = State(self.db, ["A"], "John 3:16")
+        export = Path(self.tmp.name) / "Life in John.md"
+        screen = Screen(
+            "vj:list add Life in John\n\x1b"
+            ":sort reference\n/works\nj :list add Life in John\n"
+            ":list\n\nJ\x1b"
+            f":list export Life in John > {export}\n"
+            ":list Life in John\n\nq",
+            (12, 76),
+        )
+        with patch.object(curses, "curs_set"):
+            interact(screen, state)
+        self.assertEqual(export.read_text(encoding="utf-8"), (
+            "# Life in John\n\n"
+            "**John 3:17 [A]** life and works\n\n"
+            "**John 3:16 [A]** eternal life\n\n"
+            "**John 4:1 [A]** faith works\n"
+        ))
+        self.assertEqual(label(state.k), "John 3:17")
+
+    def test_named_session_reopens_editions_verse_scope_and_query(self):
+        self.f.write_text("John 3:17 other life\n", encoding="utf-8")
+        library.install(self.db, self.f, "B")
+        state = State(self.db, ["A", "B"], "John 3:17")
+        with patch.object(curses, "curs_set"):
+            interact(Screen(":scope John\n:sort reference\n/life\n:session save Life in John\nQ", (12, 76)), state)
+        with closing(library.connect(self.path)) as db:
+            resumed = State(db, ["A"], "Genesis 1:1")
+            screen = Screen(":session\n\nRQ", (12, 76))
+            with patch.object(curses, "curs_set"):
+                interact(screen, resumed)
+            self.assertEqual((resumed.versions, label(resumed.k)), (("A", "B"), "John 3:17"))
+            self.assertEqual((resumed.scope, resumed.sort, resumed.result_query), ("John", "reference", "life"))
+            self.assertEqual(resumed.hits[resumed.hit][0], resumed.k)
+            self.assertTrue(screen.rows[0][0].startswith("NORMAL · RESULTS"))
+
     def test_search_history(self):
         with patch.object(curses, "curs_set"):
             state = State(self.db, ["A"])
@@ -696,7 +909,7 @@ class ReaderTest(unittest.TestCase):
             with patch.object(curses, "curs_set"):
                 interact(Screen("/\x15life\n" + ending, (18, 80)), state)
             self.assertEqual(label(state.k), expected)
-            self.assertEqual(len(state.back), int(expected != "Genesis 1:1"))
+            self.assertEqual(len(state.verse_jumps(state.back)), int(expected != "Genesis 1:1"))
 
     def test_search_results_keys_return_to_editable_query(self):
         cases = (
@@ -848,7 +1061,7 @@ class ReaderTest(unittest.TestCase):
         paths = []
 
         def vim(argv, *, check):
-            note = Path(argv[1])
+            note = Path(argv[-1])
             paths.append(note)
             verse = "John 3:16 [A] eternal life\n\n"
             if len(paths) == 1:
@@ -871,6 +1084,7 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(len(paths), 2)
         self.assertEqual(paths[0], paths[1])
         self.assertIn("16* eternal life", screen.output)
+        self.assertTrue(any("Personal note unchanged" in line for line in screen.output))
 
     def test_note_indicator_requires_saved_content_and_survives_reopening(self):
         folder = self.path.with_suffix(".notes")

@@ -51,6 +51,8 @@ The English catalog XML provides numeric chapter and verse labels. Some labels d
 
 Open **Import / Export** with `b` in `bvim setup`, or use `:import` and `:export` from the reader. Save any open Vim notes before exporting so their latest contents are on disk. Bundles carry a format manifest and checksums.
 
+Press Enter at the export filename prompt or omit the filename from `bvim bundle export` to save a dated `bvim-<scope>-*.zip` file in the current directory. BVim appends `.zip` to supplied names that lack the extension.
+
 | Scope | Includes | Import behavior |
 |---|---|---|
 | Full | Installed translations and study resources, lexical corpora, dictionaries, alignments, settings, bookmarks, and personal-note files | Restore to a new database path and adjacent notes directory. BVim rebuilds the search indexes locally. Open the restored library with `BVIM_DB=/path/to/restored.db bvim`. |

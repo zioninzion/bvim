@@ -73,11 +73,13 @@ Import a second local file under its own ID and enter `:versions ASV,KJV` to com
 
 ## Take personal notes
 
-With a verse selected in the reader, press Space to open its personal note in Vim. Write below the verse and save with `:wq`. Pressing Space on the same verse in the same edition reopens the saved file. An asterisk marks verses with personal notes. Notes live in `~/.local/share/bvim/library.db.notes/` by default. A custom library uses a directory named after its database file with `.notes` appended.
+With a verse selected in the reader, press Space or run `:note` to open its personal note in Vim. Press `i` to write, then Esc and `:wq` to save. When you return to the reader, an asterisk marks the saved note. Notes live in `~/.local/share/bvim/library.db.notes/` by default. A custom library uses a directory named after its database file with `.notes` appended. The `e` key saves editable copies in `edits/` beside the library.
+
+Enter `:notes` to browse notes across installed translations or `:notes Romans` to limit the list to Romans. Press `/` to find a phrase, `J` / `K` to scroll the selected note’s preview, and Enter to jump to its verse.
 
 ## Read study notes
 
-In the Study panel, use `j` / `k` or the arrow keys to move through wrapped lines, `Ctrl-D` / `Ctrl-U` for half pages, and Page Down / Page Up for full pages. Use `gg` / `G` to jump to the start or end. Use `w` / `b` to highlight the next or previous word, including across lines. Prefix a motion with a count to repeat it. Enter opens the linked verses or original-language entry for the current line. Press `/` to browse the Scripture references cited in the current note. Escape from the results returns to the same place in the notes.
+In the Study panel, press `]` or `[` to jump to the start of the next or previous note. Use `j` / `k` or the arrow keys to move through wrapped lines, `Ctrl-D` / `Ctrl-U` for half pages, and Page Down / Page Up for full pages. Use `gg` / `G` to jump to the start or end. Use `w` / `b` to highlight the next or previous word, including across lines. Prefix a motion with a count to repeat it. Enter opens the linked verses or original-language entry for the current line. Press `/` to preview the current note’s Scripture references. Use `j` / `k` to select a citation and `J` / `K` to scroll its preview. Enter opens the verse. Press `/` again or Esc to return to the same spot in the note.
 
 ## Study a verse in Greek or Hebrew
 
@@ -94,7 +96,7 @@ bvim occurrences G3056 --in John --count
 bvim morph N-NSM --in NT
 ```
 
-In the reader, press **L** at a verse. Move with **j/k**, **w/b**, or **Up/Down**. **Home/End** go to the first or last row and **Page Up/Down** move a page. **Enter**, **l**, or **Right** opens a definition or the selected occurrence passage. Press **o** from the word list or a definition to browse that lemma’s occurrences with a translation preview for the selected row. **Esc**, **h**, or **Left** returns to the previous pane. **i** toggles interlinear display and **/** filters the verse. After opening an occurrence, use **n/N** to cycle through matching verses and see your result number, **o** to reopen the occurrence list at the last result visited, **R** to view the matching passages, or **Ctrl-O** to go back through the jump history. The optional `macula-sblgnt` resource adds a second Greek edition. Use **Tab** inside the pane to switch source editions.
+In the reader, press **L** at a verse. Move with **j/k**, **w/b**, or **Up/Down**. **Home/End** go to the first or last row and **Page Up/Down** move a page. **Enter**, **l**, or **Right** opens a definition or the selected occurrence passage. Press **o** from the word list or a definition to browse that lemma’s occurrences with a translation preview for the selected row. **Esc**, **h**, or **Left** returns to the previous pane. **i** toggles interlinear display and **/** filters the verse. After opening an occurrence, use **n/N** to cycle through matching verses and see your result number, **o** to reopen the occurrence list at the last result visited, or **R** to view the matching passages. Use **Ctrl-O** and **Ctrl-I** to go back and forward between panes and passages. The optional `macula-sblgnt` resource adds a second Greek edition. Use **s** inside the word pane to switch source editions.
 
 Genesis 1:1 has seven written words and eleven analysis rows in MACULA WLC. The first row is the prefix בְּ and the second is רֵאשִׁ֖ית. The JSONL fields `position` and `word_position` expose both levels. Instructions for alignments, source-specific morphology, licensing and maintenance are in the [lexical study guide](docs/lexical.md).
 
@@ -109,7 +111,7 @@ Genesis 1:1 has seven written words and eleven analysis rows in MACULA WLC. The 
 | `bvim search QUERY [-V A,B] [--in SCOPE] [--limit N]` | One row per verse/edition. Add `--count` for total hits and distinct verses across all results. FTS accepts `--sort exact\|reference\|relevance`. |
 | `bvim search QUERY --mode regex\|glob\|fuzzy [--tolerance N]` | Explicit pattern scans within the selected corpus. |
 | `bvim setup` | Install translations and optional study resources, or open Import / Export. |
-| `bvim bundle export FILE`, `bvim bundle import FILE` | Transfer full libraries, personal notes and bookmarks, or resources. |
+| `bvim bundle export [FILE]`, `bvim bundle import FILE` | Transfer full libraries, personal notes and bookmarks, or resources. |
 | `bvim import FILE --name ID [--source SOURCE] [--license TERMS] [--versification SCHEME] [--replace]` | Validate and install a local edition or atomically update it. |
 | `bvim versions`, `bvim use ID`, `bvim remove ID` | List metadata, select the default, uninstall an edition and its dependent marks/links. |
 | `bvim export ID > edition.txt` | Recreate the imported UTF-8 file in source order. |
@@ -170,11 +172,17 @@ Verse search ignores Greek diacritics, including smooth and rough breathing mark
 | n / N, R | Next / previous accepted search hit (counts supported), reopen full result list. In a list j/k or arrows move, Enter opens. |
 | v, Space, y in results | Press v and move to select a range. Space marks or unmarks the focused row, or marks the active range. Press y to copy selected results in list order with references and edition IDs, or to copy the focused result. Esc clears the selection. |
 | `:his`, `:hist`, `:history` | Browse navigation jumps with UTC timestamps. Move with j/k or the arrow keys and press Enter to return to a location. |
-| Ctrl-O / Ctrl-I | Back / forward across jumps. Tab also sends Ctrl-I in a terminal. Ordinary j/k motion adds no jumps. |
+| Ctrl-O / Ctrl-I | Go back or forward through verse and panel jumps. Within a session, this restores the previous panel and its position, including the selected note, word, or result. Verse jumps persist across restarts. Tab sends Ctrl-I and also handles command completion when suggestions are available. Ordinary j/k motion adds no jumps. |
 | `u` / Ctrl-R | Undo / redo cursor movement, including ordinary verse motions and jumps. A counted motion is one step. A new move after undo clears redo. |
 | `m` | Add or remove the current verse's bookmark. Bookmarked verse numbers are underlined. |
 | `M` | Browse bookmarks oldest first with UTC timestamps. Move with j/k or the arrow keys, press Enter to jump, or Esc to close. After jumping, use n/N to cycle forward or backward through bookmarks. |
-| Space | Open the current verse's personal note in Vim. |
+| Space, `:note` | Open the current verse’s personal note in Vim. |
+| `:notes [REF]` | Browse personal notes, optionally within a reference. Use `/` to find a phrase. |
+| `:list add NAME` | Add the current verse, visual range, or marked search results to a named list. A list keeps insertion order and one entry per verse and translation. |
+| `:list [NAME]` | Browse list names or open a list directly. Use `J` / `K` to reorder a verse, `d` to remove it, and Enter to jump to it. |
+| `:list export NAME` | Copy the list as Markdown. Add ` > FILE` to write a new file, for example `:list export Life in John > life.md`. |
+| `:session save NAME` | Save the current verse, translations, scope, search order, and active text query. |
+| `:session [NAME]` | Browse saved study sessions or reopen one by name. Press `R` after opening a session to see its restored search results. |
 | `'a` | Recall an existing named mark by letter. |
 | v, y | Start/end verse selection, copy with references and edition IDs. Uses pbcopy, wl-copy or xclip. |
 | `e` | Open an editable copy of the current verse, visual selection, or focused search result in Vim. Save with `:wq` to keep the edited text. Files are stored in the `edits/` directory beside the active library. |
@@ -184,6 +192,7 @@ Verse search ignores Greek diacritics, including smooth and rough breathing mark
 | `:theme` / `:th` | Choose high-contrast, light, terminal, monochrome, or colorful. Use j/k or the arrows and Enter to apply. The default uses light text on black. bvim saves your choice for future sessions. |
 | L | Analyze the original-language verse locally. Use ? inside the pane for its controls. |
 | `:show` | Open the current verse in Show Words. Copies the reference when clipboard access is available. |
+| `:rec` | Open the current verse in Holy Bible.app on macOS, with the Recovery Version verse requester as a browser fallback. |
 | `:lex` / `:lexicon` | Open the current verse’s lexicon on Bible Hub. |
 | `:par` / `:parallel` | Open the current verse’s parallel translations on Bible Hub. |
 | :lookup TERM, :occ TERM | Show lexical/dictionary entries or browse linked verses. Enter on an entry opens that resource’s linked verses. |
@@ -197,6 +206,8 @@ Verse search ignores Greek diacritics, including smooth and rough breathing mark
 | ?, `:help`, Esc, q | Open help, cancel or close, or quit. In help, use j/k to scroll and [ / ] to jump between shortcuts, prompt controls, colon commands, and common workflows. |
 
 On exit, bvim saves up to 100 positions in each back, forward, undo, and redo list. Launch without a reference to resume the saved cursor and its history. Launching at a different passage counts as a new jump.
+
+Verse lists and study sessions are stored in the active library and included in full library bundles.
 
 The reader allows 10 ms for the remaining bytes of an arrow or function key after Escape. Set `ESCDELAY` (milliseconds) to override this on slower connections.
 

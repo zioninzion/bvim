@@ -289,7 +289,7 @@ class LexicalTest(unittest.TestCase):
         state = State(self.db, ["A", "B"], "John1:1")
         state.scope = "NT"
         state.set_hits(state.find("first"))
-        before = (state.k, state.versions, state.hits[:], state.back[:], state.scope)
+        before = (state.k, state.versions, state.hits[:], state.verse_jumps(state.back), state.scope)
         with (
             patch.object(curses, "curs_set"),
             patch("urllib.request.urlopen", side_effect=AssertionError),
@@ -299,19 +299,30 @@ class LexicalTest(unittest.TestCase):
                 interact(screen, state)
                 self.assertTrue(any("Λόγος" in s for s in screen.output))
                 self.assertEqual(
-                    (state.k, state.versions, state.hits, state.back, state.scope),
+                    (state.k, state.versions, state.hits, state.verse_jumps(state.back), state.scope),
                     before,
                 )
-            screen = Screen("Loj\n\x0fq", (24, 80))
+            screen = Screen("Loj\n\x0fQ", (24, 80))
             interact(screen, state)
             self.assertEqual(state.k, JOHN)
+            self.assertIn("·  occurrences", screen.rows[0][0])
+            self.assertTrue(screen.rows[1][0].startswith("John 1:1"))
+            self.assertTrue(screen.rows[2][0].startswith("Romans 8:2"))
+            self.assertTrue(screen.rows[2][1] & curses.A_REVERSE)
+            self.assertEqual(state.hits, before[2])
+            self.assertEqual(state.forward[-1][1], ROM)
+            interact(Screen("\tq", (24, 80)), state)
             self.assertEqual(
                 [(k, v) for k, v, _ in state.hits], [(JOHN, "A"), (ROM, "A")]
             )
-            self.assertEqual(state.forward[-1][1], ROM)
-            screen = Screen("\t\x1b", (12, 60))
-            lexpane.show(screen, self.db, bounds("Mk1:1")[0])
-            self.assertTrue(any("macula-sblgnt" in s for s in screen.output))
+            self.assertEqual(state.k, ROM)
+            screen = Screen("Ls\x0f\tQ", (12, 80))
+            interact(screen, State(self.db, ["A"], "Mk 1:1"))
+            headers = [line for y, _, line, _ in screen.paint if y == 0 and line.startswith("LEX")]
+            self.assertEqual(
+                [line.split()[3] for line in headers],
+                ["macula-greek", "macula-sblgnt", "macula-greek", "macula-sblgnt"],
+            )
 
     def test_lexical_token_and_concordance_navigation_shortcuts(self):
         screen = Screen("Ggg4ju\x12\n\x1b\x1b", (24, 100))

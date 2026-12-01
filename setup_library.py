@@ -7,12 +7,14 @@ import xml.etree.ElementTree as ET
 from fnmatch import fnmatchcase
 from io import BytesIO
 from pathlib import Path
+from shutil import get_terminal_size
 from typing import NamedTuple, Optional
 from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
 
 import lexdata
 import library
+from layout import width, wrap
 from refs import names
 
 REVISION = "4c8b8a4a7bd75fee381e1b55523b152191d6a1a5"
@@ -272,7 +274,9 @@ def selected_numbers(answer, available):
 
 
 def choose_local_files():
-    query = input("Path, glob, or re:PATTERN (Enter to browse .txt files): ").strip()
+    print("\nLocal verse files\n")
+    print("Enter a path, glob, or re:PATTERN. Press Enter to browse .txt files.")
+    query = input("\nPath> ").strip()
     try:
         if query.startswith("re:"):
             if not query[3:]:
@@ -307,11 +311,12 @@ def choose_local_files():
     if query:
         return files
     by_number = {str(index): file for index, file in enumerate(files, 1)}
-    print("Text files in the current directory")
+    print("\nText files in the current directory\n")
+    number_width = len(str(len(files)))
     for number, file in by_number.items():
-        print(f"  {number}. {file.name}")
+        print(f"  {number:>{number_width}}. {file.name}")
     while True:
-        answer = input("File numbers or ranges (Enter to cancel): ").strip()
+        answer = input("\nFile numbers or ranges (Enter to cancel): ").strip()
         if not answer:
             return []
         numbers = selected_numbers(answer, by_number)
@@ -360,10 +365,11 @@ def install_selection(db, selection):
 
 def run(db):
     """Offer explicitly selected installs. Return whether the user finished setup."""
-    print("\nbvim library setup")
-    print(
-        "Catalog downloads keep their source verse numbering, which can differ across editions."
-    )
+    print("\nbvim library setup\n")
+    print("\n".join(wrap(
+        "Catalog downloads keep their source verse numbering, which can differ across editions.",
+        get_terminal_size().columns,
+    )))
     matching = None
     pending = {}
     local_catalog = tuple(local_translations())
@@ -404,10 +410,13 @@ def run(db):
                     and choice[2] != "resource"
                 )
             }
-            print("\nTranslations" if matching is None else "\nMatching translations")
+            limit = get_terminal_size().columns
+            number_width = max(map(len, visible), default=1)
+            name_width = max((width(choice[0]) for choice in visible.values()), default=0)
+            print("\nTranslations\n" if matching is None else "\nMatching translations\n")
             for index, (name, title, kind, installed) in visible.items():
                 if kind == "resource" and index == str(len(TRANSLATIONS) + 1):
-                    print("\nOptional offline study resources")
+                    print("\nOptional offline study resources\n")
                 suffix = (
                     " (installed)"
                     if installed
@@ -417,29 +426,39 @@ def run(db):
                     if kind == "local"
                     else ""
                 )
-                print(f"  {index}. {name} · {title}{suffix}")
+                padding = " " * (name_width - width(name))
+                prefix = f"  {index:>{number_width}}. {name}{padding}  "
+                lines = wrap(title + suffix, limit - width(prefix))
+                print(prefix + next(lines))
+                for line in lines:
+                    print(" " * width(prefix) + line)
+            if pending:
+                selection = "Selected: " + ", ".join(item.name for item in pending.values())
+                lines = wrap(selection, limit - 2)
+                print("\n  " + "\n  ".join(lines))
+            print("\nActions\n")
             print("  l. Select local verse-per-line files")
             print("  b. Import / Export bundles")
             if pending:
-                print("Selected: " + ", ".join(item.name for item in pending.values()))
-                print("  i. Install selections    c. Clear selections")
+                print("  i. Install selections")
+                print("  c. Clear selections")
+            print("  q. Quit")
             ready = bool(installed_editions)
             enter_hint = (
-                "Enter for main menu, "
+                "  Enter. Return to the main menu"
                 if matching is not None
-                else "Enter to finish, "
+                else "  Enter. Finish setup"
                 if ready and not pending
                 else ""
             )
-            answer = (
-                input(
-                    "Numbers or ranges (e.g. 1-3,5), translation name, l for local file, b for bundles, "
-                    + enter_hint
-                    + "or q to quit: "
-                )
-                .strip()
-                .casefold()
-            )
+            if enter_hint:
+                print(enter_hint)
+            print()
+            print("\n".join(wrap(
+                "Enter numbers or ranges (e.g. 1-3,5), or type a translation name.",
+                limit,
+            )))
+            answer = input("Setup> ").strip().casefold()
             if answer == "q":
                 return False
             if not answer:

@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 from contextlib import closing
+from datetime import datetime
 from itertools import chain
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
@@ -215,10 +216,15 @@ def _export_personal(db, path, archive, manifest):
         manifest["items"].append({"edition": version, "digest": digest, "verse": k, **fields})
 
 
-def export_bundle(db, target, scope="full", identifiers=()):
-    target = Path(target).expanduser()
+def export_bundle(db, target=None, scope="full", identifiers=()):
     if scope not in SCOPES or (identifiers and scope != "resources"):
         raise ValueError("Resource selection requires the resources scope")
+    if not target:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        target = f"bvim-{scope}-{stamp}.zip"
+    target = Path(target).expanduser()
+    if target.suffix.lower() != ".zip":
+        target = target.with_name(target.name + ".zip")
     path = library_path(db)
     manifest = {"format": FORMAT, "scope": scope, "files": {}, "items": []}
     with tempfile.TemporaryDirectory(dir=target.parent) as directory:
@@ -495,26 +501,32 @@ def menu(db, action=None):
     """Run the shared setup and reader transfer menu."""
     try:
         if action is None:
-            operation = input("Import / Export [i/e, Enter to cancel]: ").strip().lower()
+            print("\nImport / Export\n\n  i. Import a bundle\n  e. Export a bundle")
+            operation = input("\nChoose i or e (Enter to cancel): ").strip().lower()
             action = {"i": "import", "e": "export"}.get(operation)
             if action is None:
                 return
         if action == "export":
-            print("1. Full library    2. Personal notes and bookmarks    3. Resources")
-            choice = input("What to export [1-3, Enter to cancel]: ").strip()
+            print(
+                "\nExport bundle\n\n"
+                "  1. Full library\n"
+                "  2. Personal notes and bookmarks\n"
+                "  3. Resources"
+            )
+            choice = input("\nWhat to export [1-3, Enter to cancel]: ").strip()
             if choice not in ("1", "2", "3"):
                 return
             scope = SCOPES[int(choice) - 1]
             identifiers = ()
             if scope == "resources":
                 catalogs = _select_resources(db, ())
+                print("\nAvailable resources\n")
                 for kind, names in zip(("edition", "study", "lexicon"), catalogs):
                     print(" ".join(f"{kind}:{name}" for name in sorted(names)))
-                identifiers = input("Resource IDs separated by commas (Enter for all): ").strip()
+                identifiers = input("\nResource IDs separated by commas (Enter for all): ").strip()
                 identifiers = [item.strip() for item in identifiers.split(",") if item.strip()]
-            path = input("Bundle file to create (Enter to cancel): ").strip()
-            if path:
-                print(export_bundle(db, path, scope, identifiers))
+            path = input("\nBundle filename (Enter for a dated name): ").strip()
+            print(export_bundle(db, path, scope, identifiers))
         else:
             path = input("Bundle file to import (Enter to cancel): ").strip()
             if not path:

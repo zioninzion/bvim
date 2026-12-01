@@ -1,23 +1,30 @@
 """Keyboard reader. Screen-independent State also drives workflow benchmarks."""
 
+from __future__ import annotations
+
 import curses
 import json
 import os
 import re
+import sys
+import termios
 from bisect import bisect_left
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
+from typing import NamedTuple
 
 import bundles
 import lexical
 import study
+import study_workspace
 import styled
 import themes
 from layout import columns, differences, display_wrap
 from layout import width as cell_width
-from lexpane import QuitReader
+from lexpane import JumpHistory, LexicalLocation, QuitReader
 from library import (
     SearchCounts,
     bookmarks,
@@ -49,7 +56,9 @@ SEARCH_PREVIEW_LIMIT = 101
 def study_layout(items, width):
     rows = []
     words = []
+    note_starts = []
     for entry, item in enumerate(items):
+        note_starts.append(len(rows))
         for paragraph in item.splitlines() or [""]:
             for line in display_wrap(paragraph, width):
                 words.extend(
@@ -57,10 +66,10 @@ def study_layout(items, width):
                     for word in re.finditer(r"\S+", line)
                 )
                 rows.append((entry, line))
-    return rows, words
+    return rows, words, note_starts
 
 
-STUDY_KEYS = "j/k line  Ctrl-D/U half-page  w/b word  / refs  Enter inspect  Esc back"
+STUDY_KEYS = "]/[ next/prev note  / preview refs  j/k line  Ctrl-D/U half-page  w/b word  Enter inspect  Esc back"
 
 BIBLE_HUB_SECTIONS = {
     "lex": "text",
@@ -69,6 +78,56 @@ BIBLE_HUB_SECTIONS = {
     "parallel": "parallel",
 }
 NAVIGATION_LIMIT = 100
+WORKSPACE_PANELS = {"NOTES", "NOTE FILTER", "LISTS", "VERSE LIST", "SESSIONS"}
+READER_PANELS = {
+    "BOOKMARKS", "HELP", "HISTORY", "RESULTS", "STUDY", "THEME", "VERSIONS",
+    *WORKSPACE_PANELS,
+}
+
+
+@dataclass(frozen=True)
+class LexicalPanel:
+    k: int
+    origin: ReaderLocation
+    aligned: tuple | None = None
+    resume: lexical.LemmaHits | None = None
+    resume_position: int | None = None
+    location: LexicalLocation | None = None
+
+
+class ReaderLocation(NamedTuple):
+    mode: str
+    items: list
+    index: int
+    offset: int
+    preferred_word: int | None
+    anchor: int | None
+    message: str
+    prompt: tuple
+    study: tuple
+    study_navigation: ListNavigation
+    list_navigation: ListNavigation
+    marks: set
+    results: tuple
+    lexical: LexicalPanel | None
+
+    def copy(self):
+        panel = self.lexical
+        if panel is not None and panel.location is not None:
+            panel = replace(panel, location=panel.location.copy())
+        return self._replace(
+            study_navigation=self.study_navigation.copy(),
+            list_navigation=self.list_navigation.copy(),
+            marks=self.marks.copy(),
+            lexical=panel,
+        )
+
+
+class ViewJump(NamedTuple):
+    """A session view attached to one edge of the jump list."""
+
+    view: ReaderLocation | None
+    panel_only: bool
 
 
 def navigation_timestamp():
@@ -155,9 +214,7 @@ class State:
             self.restore(old)
             raise ValueError("Reference unavailable in selected editions")
         if old != (self.versions, k):
-            self.back.append((*old, self.visited_at))
-            self.visited_at = navigation_timestamp()
-            self.forward.clear()
+            self.remember_jump((*old, self.visited_at))
         self.anchor = None
 
     def cycle_version(self):
@@ -181,12 +238,26 @@ class State:
         self.i = bisect_left(self.keys, k)
         self.anchor = None
 
-    def history(self, back):
+    def remember_jump(self, location):
+        self.back.append(location)
+        self.visited_at = navigation_timestamp()
+        self.forward.clear()
+
+    def history(self, back, view=None):
         src, dst = (self.back, self.forward) if back else (self.forward, self.back)
         if src:
-            dst.append((self.versions, self.k, self.visited_at))
-            versions, k, self.visited_at = src.pop()
+            versions, k, stamp, *views = src.pop()
+            target = views[0] if views else ViewJump(None, False)
+            dst.append(
+                (self.versions, self.k, self.visited_at, ViewJump(view, target.panel_only))
+            )
+            self.visited_at = stamp
             self.restore((versions, k))
+            return target.view
+
+    @staticmethod
+    def verse_jumps(stack):
+        return [row[:3] for row in stack if len(row) == 3 or not row[3].panel_only]
 
     def load_navigation(self):
         settings = dict(
@@ -242,15 +313,17 @@ class State:
     def save_navigation(self):
         current = self.versions, self.k
         saved = {
-            name: getattr(self, name)[-NAVIGATION_LIMIT:]
-            for name in ("back", "forward", "undo_locations", "redo_locations")
+            "back": self.verse_jumps(self.back)[-NAVIGATION_LIMIT:],
+            "forward": self.verse_jumps(self.forward)[-NAVIGATION_LIMIT:],
+            "undo_locations": self.undo_locations[-NAVIGATION_LIMIT:],
+            "redo_locations": self.redo_locations[-NAVIGATION_LIMIT:],
         }
         saved["current"] = (*current, self.visited_at)
         self.db.executemany(
             "INSERT OR REPLACE INTO settings VALUES(?,?)",
             (
                 ("navigation_history", json.dumps(saved)),
-                ("history", json.dumps([row[:2] for row in [*self.back, current][-NAVIGATION_LIMIT:]])),
+                ("history", json.dumps([row[:2] for row in [*saved["back"], current][-NAVIGATION_LIMIT:]])),
             ),
         )
 
@@ -357,15 +430,38 @@ class State:
         scopes(value)
         self.scope = value or None
 
-    def selected_text(self):
+    def selected_rows(self, anchor=None):
         first, last = sorted(
-            (self.anchor if self.anchor is not None else self.i, self.i)
+            (anchor if anchor is not None else self.i, self.i)
         )
+        for k in self.keys[first : last + 1]:
+            for version, text in self.rows(self.versions, k):
+                yield k, version, text
+
+    def selected_text(self):
         return "\n".join(
-            f"{label(key)} [{version}] {text}"
-            for key in self.keys[first : last + 1]
-            for version, text in self.rows(self.versions, key)
+            f"{label(k)} [{version}] {text}"
+            for k, version, text in self.selected_rows(self.anchor)
         )
+
+    def save_session(self, name, query):
+        with self.db:
+            study_workspace.write_entry(self.db, "session", name, {
+                "versions": self.versions, "verse": self.k, "scope": self.scope,
+                "query": query, "sort": self.sort,
+            })
+
+    def open_session(self, name):
+        saved = study_workspace.read_entry(self.db, "session", name)
+        if saved is None:
+            raise ValueError(f"Unknown study session {name!r}")
+        versions = tuple(edition(self.db, version) for version in saved["versions"])
+        k, scope, query, sort = (saved[key] for key in ("verse", "scope", "query", "sort"))
+        hits = search(self.db, versions, query, scope, highlight=True, sort=sort) if query else []
+        self.jump(versions, k)
+        self.scope, self.sort = scope, sort
+        self.set_hits(hits, query=query)
+        self.hit = next((i for i, (key, _, _) in enumerate(hits) if key == k), 0)
 
     def accept(self, i):
         if self.hits:
@@ -416,7 +512,10 @@ def completions(state, buf):
         if c.startswith(buf.casefold())
     ]
     commands.extend(
-        c for c in ("help", "history", *BIBLE_HUB_SECTIONS, "import", "export", "show")
+        c for c in (
+            "help", "history", *BIBLE_HUB_SECTIONS, "import", "export", "show", "rec",
+            "note", "notes", "list", "session",
+        )
         if c.startswith(buf.casefold())
     )
     if len(commands) > 1:
@@ -428,8 +527,9 @@ def completions(state, buf):
         for position, submitted in enumerate(state.prompt_history("command_history")):
             name = submitted.partition(" ")[0].casefold()
             recent.setdefault(aliases.get(name, name), position)
-        commands.sort(key=lambda option: recent.get(
-            aliases.get(option.strip(), option.strip()), len(recent) + 100
+        commands.sort(key=lambda option: (
+            option.strip() != buf.casefold(),
+            recent.get(aliases.get(option.strip(), option.strip()), len(recent) + 100),
         ))
     books = [names[i] + " " for i in choices(buf)[:8]]
     books.sort(key=lambda name: not name.casefold().startswith(buf.casefold()))
@@ -453,7 +553,7 @@ def open_reader(db, versions, ref):
     # ncurses reads this during initialization to distinguish Esc from arrow keys.
     os.environ.setdefault("ESCDELAY", "10")
     try:
-        curses.wrapper(interact, state, query)
+        curses.wrapper(terminal_reader, state, query)
     except curses.error as error:
         raise ValueError(f"Terminal initialization or input failed: {error}") from error
     finally:
@@ -468,6 +568,21 @@ def open_reader(db, versions, ref):
                 ("last:" + state.versions[0], str(state.k)),
             )
         state.rows.cache_clear()
+
+
+def terminal_reader(win, state, query):
+    # Some terminals bind Ctrl-O to output discard even in cbreak mode.
+    discard = getattr(termios, "VDISCARD", None)
+    if discard is not None:
+        try:
+            fd = sys.stdin.fileno()
+            options = termios.tcgetattr(fd)
+            if options[6][discard] == b"\x0f":
+                options[6][discard] = bytes((os.fpathconf(fd, "PC_VDISABLE"),))
+                termios.tcsetattr(fd, termios.TCSANOW, options)
+        except (OSError, ValueError, termios.error):
+            pass
+    interact(win, state, query)
 
 
 class Heading(str):
@@ -488,12 +603,12 @@ HELP_SECTIONS = (
             ("J/K", "Scroll within a wrapped verse."),
             (
                 "Ctrl-O / Ctrl-I",
-                "Go back or forward through jumps, such as opening a search hit. Tab also goes forward.",
+                "Go back or forward through verse and panel jumps. Ctrl-I also works as Tab outside command completion.",
             ),
             ("Q", "Quit the reader outside text prompts."),
             ("u / Ctrl-R", "Undo or redo cursor movement, including j/k. A counted move such as 10j is one step."),
             ("m / M", "Press m to toggle a bookmark. An underlined verse number marks it. Press M for the list in timestamp order."),
-            ("Space", "Open the verse’s personal note in Vim. Save with :wq. An asterisk marks a verse with a note."),
+            ("Space, :note", "Edit the verse’s personal note in Vim. Press i to write, then Esc and :wq to save. An asterisk marks a saved note."),
             ("'a", "Recall an existing named mark."),
             ("/, :", "Open the search or command prompt."),
             ("n/N", "After opening a search hit, occurrence, or bookmark, go to the next or previous entry in that list."),
@@ -530,7 +645,7 @@ HELP_SECTIONS = (
             ),
             (
                 "Study notes",
-                "Scroll by wrapped lines or pages. Use w/b to move by word and Enter to inspect the current entry.",
+                "Use ] or [ to change notes. Press / to preview Scripture references, J/K to scroll the preview, and Enter to follow a citation. Esc returns to the same place in the note.",
             ),
         ),
     ),
@@ -551,7 +666,16 @@ HELP_SECTIONS = (
             (":import / :export", "Transfer a full library, personal notes and bookmarks, or selected study resources."),
             (":lookup TERM", "Look up a dictionary or lexical entry."),
             (":occ TERM", "Browse occurrences or linked verses."),
+            (":note", "Edit the current verse’s personal note in Vim."),
+            (":notes [REF]", "Browse personal notes. Press / to find a phrase, J/K to scroll the preview, and Enter to open the verse."),
+            (":list [NAME]", "Browse saved verse lists. Use :list add NAME on a verse, visual range or search selection."),
+            (":list export NAME", "Copy a verse list as Markdown. Append > FILE to write it to a new file."),
+            (":session [NAME]", "Browse or open study sessions. Use :session save NAME to save the verse, editions, scope and search."),
             (":show", "Open the current verse in Show Words."),
+            (
+                ":rec",
+                "Open the current verse in Holy Bible or on the Recovery Version website.",
+            ),
             (":lex / :lexicon", "Open the current verse on Bible Hub’s lexicon."),
             (
                 ":par / :parallel",
@@ -818,24 +942,74 @@ def edit_in_vim(win, db, text, *, note=None):
             draft.write(text + "\n")
         path = Path(draft.name)
     else:
-        path = personal_note_path(library_path, *note)
+        version, k = note
+        path = personal_note_path(library_path, version, k)
         path.parent.mkdir(mode=0o700, exist_ok=True)
         try:
             with path.open("x", encoding="utf-8") as file:
-                file.write(text + "\n\n")
+                file.write(f"{label(k)} [{version}] {text}\n\n")
         except FileExistsError:
             pass
+        original = path.read_bytes()
     description = "Personal note" if note is not None else "Editable copy"
     curses.def_prog_mode()
     curses.endwin()
     try:
-        subprocess.run([vim, str(path)], check=True)
+        subprocess.run([vim, *(["+"] if note is not None else []), str(path)], check=True)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError(f"Vim failed. {description}: {path}") from error
     finally:
         curses.reset_prog_mode()
         win.clearok(True)
-    return f"{description}: {path}"
+    if note is None:
+        return f"Editable copy · use :note for personal notes · {path}"
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        content = b""
+    reference = f"{label(k)} [{version}]"
+    if bundles.has_note(content, version, k, text):
+        status = "unchanged" if content == original else "saved"
+        return f"Personal note {status} · {reference} · :notes to browse"
+    return "No note text saved · Press i in Vim, then Esc and :wq"
+
+
+def open_recovery_app(k, previous):
+    import subprocess
+
+    if sys.platform != "darwin":
+        return False
+    book, chapter, verse = parts(k)
+    name = names[book].replace(" of ", "of").replace(" ", "")
+    if name[0].isdigit():
+        prefix = {"1": "F", "2": "S", "3": "T"}[name[0]] + name[1:3]
+    else:
+        prefix = {57: "Phm", 65: "Jde"}.get(book, name[:3])
+    base = "https://text.recoveryversion.bible/"
+    url = f"{base}{book:02}_{name}_{chapter}.htm#{prefix}{chapter}-{verse}"
+    links = [url]
+    if previous is not None and previous != k and parts(previous)[:2] == (book, chapter):
+        # Holy Bible can ignore a different verse in the chapter it already has open.
+        other = (
+            "55_2Timothy_4.htm#STi4-2"
+            if (book, chapter) == (55, 3)
+            else "55_2Timothy_3.htm#STi3-16"
+        )
+        links.insert(0, base + other)
+    try:
+        for link in links:
+            subprocess.run(
+                ["open", "-a", "Holy Bible", link], check=True, capture_output=True
+            )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
+def preview_lines(title, text, width):
+    yield Heading(title)
+    for line in text.splitlines():
+        yield from display_wrap(line, width) if line.strip() else ("",)
 
 
 def interact(win, s, initial_query=""):
@@ -853,6 +1027,8 @@ def interact(win, s, initial_query=""):
     preview_summary = None
     history_pos = 0
     history_choices = []
+    history_current = 0
+    recovery_app_verse = None
     try:
         curses.curs_set(0)
     except curses.error:
@@ -876,19 +1052,24 @@ def interact(win, s, initial_query=""):
             msg = str(error)
     completion_idx = 0
     completion_options = []
+    prompt_origin = None
     parent_study = None
+    study_anchor = None
+    study_terms = []
     citation_summary = None
     study_top, study_row, study_word = 0, 0, None
     study_navigation = ListNavigation()
     numbers = True
     preferred_word = None
     list_mode, list_items = None, None
+    list_navigation = ListNavigation()
     result_anchor = None
     result_marks = set()
     opened_search_results = None
     bookmark_rows = bookmarks(s.db)
     bookmark_locations = {(version, k) for k, version, _ in bookmark_rows}
     opened_bookmark = None
+    lexical_panel = None
     library_path = Path(s.db.execute("PRAGMA database_list").fetchone()[2])
 
     @lru_cache(maxsize=512)
@@ -903,9 +1084,181 @@ def interact(win, s, initial_query=""):
         text = s.rows((version,), k)[0][1]
         return bundles.has_note(content, version, k, text)
 
+    def edit_personal_note():
+        for version in s.versions:
+            row = next(passage(s.db, version, (s.k, s.k)), None)
+            if row is not None:
+                try:
+                    return edit_in_vim(win, s.db, row[1], note=(version, s.k))
+                finally:
+                    has_personal_note.cache_clear()
+        raise ValueError("Verse unavailable")
+
     parallel = changes = expanded = False
     headings = True
+
+    def capture_view():
+        return ReaderLocation(
+            mode, items, idx, offset, preferred_word, s.anchor, msg,
+            (buf, preview_summary, completion_idx, completion_options,
+             history_pos, history_choices, prompt_origin, history_current),
+            (study_terms, study_anchor, parent_study, citation_summary,
+             study_top, study_row, study_word),
+            study_navigation,
+            list_navigation,
+            result_marks,
+            (result_anchor, s.hits, s.hit, s.result_summary, s.result_query,
+             s.highlights, s.occurrences, s.occurrence_position,
+             opened_search_results, opened_bookmark),
+            lexical_panel,
+        )
+
+    def restore_view(view):
+        nonlocal mode, items, idx, offset, preferred_word, msg
+        nonlocal buf, preview_summary, completion_idx, completion_options
+        nonlocal history_pos, history_choices, prompt_origin, history_current
+        nonlocal study_terms, study_anchor, parent_study, citation_summary
+        nonlocal study_top, study_row, study_word, study_navigation
+        nonlocal list_mode, list_items, list_navigation, result_marks, result_anchor
+        nonlocal opened_search_results, opened_bookmark, lexical_panel
+        (
+            mode, items, idx, offset, preferred_word, s.anchor, msg,
+            prompt, study_state, study_navigation, list_navigation,
+            result_marks, results, lexical_panel,
+        ) = view.copy()
+        (
+            buf, preview_summary, completion_idx, completion_options, history_pos,
+            history_choices, prompt_origin, history_current,
+        ) = prompt
+        (
+            study_terms, study_anchor, parent_study, citation_summary,
+            study_top, study_row, study_word,
+        ) = study_state
+        (
+            result_anchor, s.hits, s.hit, s.result_summary, s.result_query,
+            s.highlights, s.occurrences, s.occurrence_position,
+            opened_search_results, opened_bookmark,
+        ) = results
+        list_mode, list_items = mode, HELP if mode == "HELP" else items
+
+    def traverse_history(back):
+        nonlocal mode, offset, preferred_word, pending, count, msg, lexical_panel
+        if not (s.back if back else s.forward):
+            msg = f"No {'earlier' if back else 'later'} jump"
+            if lexical_panel is not None:
+                lexical_panel = replace(
+                    lexical_panel, location=lexical_panel.location._replace(notice=msg)
+                )
+            return
+        previous = s.versions, s.k
+        target = s.history(back, capture_view().copy())
+        pending = count = ""
+        if target is None:
+            mode, offset, preferred_word, msg, lexical_panel = "NORMAL", 0, None, "", None
+        else:
+            restore_view(target)
+        if previous != (s.versions, s.k):
+            s.undo_locations.append(previous)
+            s.redo_locations.clear()
+
+    def record_action(origin, previous, timestamp, previous_jump):
+        if s.back and s.back[-1] is not previous_jump:
+            s.back[-1] = (*s.back[-1][:3], ViewJump(origin.copy(), False))
+            return
+        changed_panel = origin.mode != mode and (
+            origin.mode in READER_PANELS or mode in READER_PANELS or origin.mode == "LEX"
+        ) and {origin.mode, mode} != {"NOTES", "NOTE FILTER"}
+        replaced_results = origin.mode == mode == "RESULTS" and items is not origin.items
+        if changed_panel or replaced_results:
+            s.remember_jump((*previous, timestamp, ViewJump(origin.copy(), True)))
+
+    def checkpoint_lexical(location):
+        nonlocal lexical_panel
+        previous = lexical_panel.location
+        if previous is None or (location.mode, location.selected) != (
+            previous.mode, previous.selected
+        ):
+            origin = lexical_panel.origin if previous is None else capture_view().copy()
+            s.remember_jump((s.versions, s.k, s.visited_at, ViewJump(origin, True)))
+        lexical_panel = replace(lexical_panel, location=location)
+
+    def browse_lexical():
+        nonlocal mode, offset, opened_bookmark, msg
+        from lexpane import show
+
+        panel = lexical_panel
+        try:
+            target = show(
+                win, s.db, panel.k, panel.aligned, version=s.versions[0],
+                available=s.keys, scope=s.scope, set_scope=s.set_scope, palette=palette,
+                resume=panel.resume, resume_position=panel.resume_position,
+                preview=s.occurrence_preview, location=panel.location,
+                checkpoint=checkpoint_lexical,
+            )
+        except (ValueError, OSError) as error:
+            restore_view(panel.origin)
+            msg = str(error)
+            return
+        if isinstance(target, JumpHistory):
+            traverse_history(target.back)
+            return
+        origin = capture_view().copy()
+        previous = s.versions, s.k
+        timestamp = s.visited_at
+        previous_jump = s.back[-1] if s.back else None
+        restore_view(panel.origin)
+        msg = ""
+        if target is not None:
+            try:
+                s.accept_occurrence(target)
+            except (ValueError, OSError) as error:
+                msg = str(error)
+            else:
+                opened_bookmark = None
+                mode, offset = "NORMAL", 0
+        record_action(origin, previous, timestamp, previous_jump)
+        if previous != (s.versions, s.k):
+            s.undo_locations.append(previous)
+            s.redo_locations.clear()
+
+    def resume_session(name):
+        nonlocal mode, offset, preferred_word, opened_search_results, opened_bookmark, msg
+        s.open_session(name)
+        opened_bookmark = None
+        opened_search_results = s.hits if s.result_query is not None and s.hits else None
+        mode, offset, preferred_word = "NORMAL", 0, None
+        msg = f"Study session: {name}"
+
+    def restore_prompt_origin():
+        nonlocal prompt_origin
+        origin = prompt_origin
+        restore_view(origin)
+        prompt_origin = origin
+
+    def verses_to_save():
+        if prompt_origin and prompt_origin.mode == "RESULTS":
+            index = prompt_origin.index
+            anchor = prompt_origin.results[0]
+            indices = set(prompt_origin.marks)
+            if anchor is not None:
+                first, last = sorted((anchor, index))
+                indices.update(range(first, last + 1))
+            if not prompt_origin.items:
+                return []
+            return [prompt_origin.items[i][:2] for i in sorted(indices or {index})]
+        anchor = prompt_origin.anchor if prompt_origin else None
+        return [
+            (k, version) for k, version, text in s.selected_rows(anchor)
+            if text != "[missing]" or next(passage(s.db, version, (k, k)), None) is not None
+        ]
+
     while True:
+        if mode == "LEX":
+            try:
+                browse_lexical()
+            except QuitReader:
+                return
+            continue
         if mode == "VISUAL" and s.anchor is None:
             mode = "NORMAL"
         word = None
@@ -966,17 +1319,24 @@ def interact(win, s, initial_query=""):
                     pass
 
         detail = ""
+        panel_name = "NOTES" if mode == "NOTE FILTER" else mode
         if mode == "SEARCH" and preview_summary is not None:
             detail = f"  {preview_summary}"
         elif mode == "RESULTS":
             detail = f"  {citation_summary or s.result_summary}"
+        elif mode == "VERSE LIST":
+            detail = f"  {buf}"
+        elif mode == "NOTES" and buf:
+            detail = f"  /{buf}"
         put(
             0,
-            f"{'NORMAL · RESULTS' if mode == 'RESULTS' else mode}{detail}  {label(s.k)}  {' / '.join(s.versions)}",
+            f"{'NORMAL · RESULTS' if mode == 'RESULTS' else panel_name}{detail}  {label(s.k)}  {' / '.join(s.versions)}",
             palette.status or curses.A_REVERSE,
         )
         visible = 0
         y = 1
+        page_rows = max(1, height - 2)
+        preview = None
         if mode != "RESULTS" or list_mode != mode or items is not list_items:
             result_anchor = None
             result_marks.clear()
@@ -986,7 +1346,9 @@ def interact(win, s, initial_query=""):
             else range(0)
         )
         if mode == "STUDY":
-            study_rows, study_words = study_layout(tuple(items), max(1, width - 2))
+            study_rows, study_words, note_starts = study_layout(
+                tuple(items), max(1, width - 2)
+            )
             study_row = min(study_row, max(0, len(study_rows) - 1))
             if study_rows:
                 idx = study_rows[study_row][0]
@@ -1005,18 +1367,27 @@ def interact(win, s, initial_query=""):
                     line = styled.MatchedText(line, (), [(left, right)])
                 put(y, line, curses.A_REVERSE if row == study_row else 0)
                 y += 1
-        elif mode in ("HELP", "SEARCH", "RESULTS", "THEME", "BOOKMARKS", "VERSIONS", "HISTORY"):
+        elif mode in READER_PANELS or mode == "SEARCH":
             lines = HELP if mode == "HELP" else items
             if mode != list_mode or lines is not list_items:
                 list_navigation = ListNavigation()
                 list_mode, list_items = mode, lines
             line_width = max(1, width - 2)
             if mode in ("SEARCH", "RESULTS"):
+                if mode == "RESULTS" and citation_summary is not None and items and height >= 6:
+                    page_rows //= 2
+                    k, version, _ = items[idx]
+                    versions = (version, *(v for v in s.versions if v != version))
+                    body = "\n\n".join(
+                        f"[{v}] {text}" for v, text in s.rows(versions, k)
+                        if text != "[missing]" or v == version
+                    )
+                    preview = preview_lines(label(k), body, line_width)
                 for y, (line, attr) in enumerate(
                     search_result_lines(
                         lines,
                         idx,
-                        height - 2,
+                        page_rows,
                         line_width,
                         result_marks if mode == "RESULTS" else None,
                         selection,
@@ -1036,14 +1407,40 @@ def interact(win, s, initial_query=""):
                         version = lines[i]
                         line = version + (" (active)" if version in s.versions else "")
                     else:
-                        versions, k, stamp = lines[i]
+                        versions, k, stamp = lines[i][:3]
                         line = f"{label(k)} [{' / '.join(versions)}]"
-                        if i == len(s.forward):
+                        if i == history_current:
                             line += " (current)"
                         line += f"  {navigation_time(stamp)}"
                     put(i - start + 1, line, curses.A_REVERSE if i == idx else 0)
                 if mode == "BOOKMARKS" and not lines:
                     put(1, "No bookmarks yet. Press m on a verse to add one.")
+            elif mode in WORKSPACE_PANELS:
+                if panel_name == "NOTES":
+                    phrase = " ".join(buf.casefold().split())
+                    lines = [note for note in items if not phrase or note.matches(phrase)]
+                    if lines and height >= 6:
+                        page_rows //= 2
+                        preview = preview_lines(lines[idx].reference, lines[idx].body, line_width)
+                start = max(0, min(idx - page_rows // 2, len(lines) - page_rows))
+                for i in range(start, min(start + page_rows, len(lines))):
+                    if panel_name == "NOTES":
+                        line = f"{lines[i].reference}  {' '.join(lines[i].body.split())}"
+                    elif mode == "VERSE LIST":
+                        k, version = lines[i]
+                        (_, text), = s.rows((version,), k)
+                        line = f"{label(k)} [{version}]  {text}"
+                    else:
+                        line = lines[i]
+                    put(i - start + 1, line, curses.A_REVERSE if i == idx else 0)
+                if not lines:
+                    put(1, {
+                        "NOTES": "No matching personal notes. Use :note at a verse to write one.",
+                        "NOTE FILTER": "No matching personal notes",
+                        "LISTS": "No saved verse lists",
+                        "VERSE LIST": "This verse list is empty",
+                        "SESSIONS": "No saved study sessions",
+                    }[mode])
             else:
                 start = max(0, idx - max(0, (height - 3) // 2)) if mode == "THEME" else idx
                 for i in range(start, len(lines)):
@@ -1081,9 +1478,17 @@ def interact(win, s, initial_query=""):
                 )
 
             visible, current_lines = draw_passage(s, put, height, offset, render)
+        if preview is not None:
+            title = next(preview)
+            available = height - page_rows - 3
+            rows = list(preview)
+            offset = min(offset, max(0, len(rows) - available))
+            put(page_rows + 1, title, curses.A_BOLD)
+            for y, line in enumerate(rows[offset:offset + available], page_rows + 2):
+                put(y, line)
         if word is not None and mode == "NORMAL" and not msg:
             msg = f"Word {word + 1}: {tokens[word]}   Enter lookup"
-        prompt = {"SEARCH": "/", "COMMAND": ":"}.get(mode)
+        prompt = {"SEARCH": "/", "COMMAND": ":", "NOTE FILTER": "/"}.get(mode)
         default_footer = (
             STUDY_KEYS if mode == "STUDY" else pending + count or "? help  : jump  / search"
         )
@@ -1093,10 +1498,16 @@ def interact(win, s, initial_query=""):
             default_footer = "j/k move  Enter switch  Esc close"
         if mode == "BOOKMARKS":
             default_footer = "j/k move  Enter open  Esc close"
+        if mode == "NOTES":
+            default_footer = "j/k move  / find  J/K preview  Enter jump  Esc close"
+        if mode in ("LISTS", "SESSIONS"):
+            default_footer = "j/k move  Enter open  Esc close"
+        if mode == "VERSE LIST":
+            default_footer = "j/k move  J/K reorder  d remove  Enter jump  Esc close"
         if mode == "RESULTS":
-            default_footer = "j/k move  v range  Space mark  y copy  Enter open"
+            default_footer = "j/k move  v range  Space mark  y copy  :list add  Enter open"
             if citation_summary is not None:
-                default_footer += "  Esc note"
+                default_footer = "/ or Esc back to note  j/k choose  J/K preview  Enter open"
             elif s.result_query is not None:
                 default_footer += "  Esc edit search"
         ghost = ""
@@ -1125,14 +1536,40 @@ def interact(win, s, initial_query=""):
         key = win.get_wch()
         if isinstance(key, int):
             key = curses.keyname(key).decode()
-        if key == "Q" and mode not in ("COMMAND", "SEARCH"):
+        if key == "Q" and mode not in ("COMMAND", "SEARCH", "NOTE FILTER"):
             return
         if key == "KEY_RESIZE":
             continue
+        if key == "\x0f" or (
+            key == "\t" and mode != "NOTE FILTER" and not (mode == "COMMAND" and completion_options)
+        ):
+            traverse_history(key == "\x0f")
+            continue
+        previous_view = capture_view()
+        previous_jump = s.back[-1] if s.back else None
         msg = ""
         previous_location = s.versions, s.k
         previous_timestamp = s.visited_at
         try:
+            if mode == "NOTE FILTER":
+                if key in (*ENTER, "\x1b"):
+                    mode = "NOTES"
+                    continue
+                if key == "\x15":
+                    buf = ""
+                elif key == "\x17":
+                    buf = re.sub(r"\S+$", "", buf.rstrip())
+                elif key in ("KEY_BACKSPACE", "\x7f", "\b"):
+                    buf = buf[:-1]
+                elif len(key) == 1 and key.isprintable():
+                    buf += key
+                idx, offset = 0, 0
+                continue
+            if mode == "RESULTS" and key == ":":
+                mode, buf = "COMMAND", ""
+                completion_idx, completion_options = 0, []
+                history_pos, history_choices = 0, []
+                continue
             verse_motion = key in (
                 "j",
                 "k",
@@ -1159,7 +1596,8 @@ def interact(win, s, initial_query=""):
                 verse_motion or key.isdecimal() or key in ("w", "b", "L", "e", "m", " ", *ENTER)
             ):
                 preferred_word = None
-            if mode == "RESULTS" and key == "\x1b" and (result_marks or selection):
+            if (mode == "RESULTS" and citation_summary is None and key == "\x1b"
+                and (result_marks or selection)):
                 result_anchor = None
                 result_marks.clear()
                 continue
@@ -1175,23 +1613,29 @@ def interact(win, s, initial_query=""):
                 preview_summary = s.result_summary
                 history_pos, history_choices = 0, []
                 continue
+            if mode == "RESULTS" and parent_study and (
+                key == "\x1b" or (key == "/" and citation_summary is not None)
+            ):
+                items, study_terms, idx = parent_study
+                parent_study, mode = None, "STUDY"
+                citation_summary = None
+                offset = 0
+                msg = STUDY_KEYS
+                continue
             if key == "\x1b":
-                if mode == "RESULTS" and parent_study:
-                    items, study_terms, idx = parent_study
-                    parent_study, mode = None, "STUDY"
-                    citation_summary = None
-                    msg = STUDY_KEYS
+                if mode == "COMMAND" and prompt_origin and prompt_origin.mode == "RESULTS":
+                    restore_prompt_origin()
                     continue
                 preferred_word = None
                 mode, buf, count, pending = "NORMAL", "", "", ""
                 s.anchor = None
                 continue
             if (
-                mode in ("HELP", "STUDY", "RESULTS", "THEME", "BOOKMARKS", "VERSIONS", "HISTORY")
+                mode in READER_PANELS
                 or mode == "SEARCH"
                 and key in ("\x06", "\x02", *ENTER)
             ):
-                size = len(HELP) if mode == "HELP" else len(items)
+                size = len(items) if mode == "STUDY" else len(lines)
                 if mode == "HELP" and key in ("[", "]"):
                     if key == "]":
                         section = min(
@@ -1217,18 +1661,45 @@ def interact(win, s, initial_query=""):
                         study_row = study_words[study_word][0]
                         continue
                     position = study_navigation.move(
-                        key, study_row, len(study_rows), height - 2
+                        key,
+                        study_row,
+                        len(study_rows),
+                        height - 2,
+                        section_starts=note_starts,
                     )
                     if position is not None:
                         if position != study_row:
                             study_row, study_word = position, None
                         continue
                 elif mode != "SEARCH":
-                    position = list_navigation.move(key, idx, size, height - 2)
+                    position = list_navigation.move(key, idx, size, page_rows)
                     if position is not None:
+                        if position != idx and (mode == "NOTES" or citation_summary is not None):
+                            offset = 0
                         idx = position
                         continue
-                if mode == "SEARCH" and key in ("\x06", "\x02"):
+                if mode == "NOTES" and key == "/":
+                    mode = "NOTE FILTER"
+                elif key in ("J", "K") and (
+                    mode == "NOTES" or mode == "RESULTS" and citation_summary is not None
+                ):
+                    offset = max(0, offset + (1 if key == "J" else -1))
+                elif mode == "VERSE LIST" and items and key in ("J", "K", "d"):
+                    items, idx = study_workspace.change_verse_list(
+                        s.db, buf, items[idx], {"J": 1, "K": -1, "d": 0}[key]
+                    )
+                elif mode in WORKSPACE_PANELS and key in ENTER and lines:
+                    if mode == "LISTS":
+                        buf = items[idx]
+                        items, idx, mode = study_workspace.verse_list(s.db, buf), 0, "VERSE LIST"
+                    elif mode == "SESSIONS":
+                        resume_session(items[idx])
+                    else:
+                        k, version = lines[idx][:2]
+                        s.jump([version], k)
+                        opened_bookmark = None
+                        mode, offset = "NORMAL", 0
+                elif mode == "SEARCH" and key in ("\x06", "\x02"):
                     idx = max(
                         0,
                         min(size - 1, idx + (1 if key == "\x06" else -1)),
@@ -1301,7 +1772,7 @@ def interact(win, s, initial_query=""):
                     s.remember_search(buf)
                     msg = "No matching verses"
                 elif key == "/" and mode == "STUDY":
-                    query = note_reference_query(items[idx]) if items else ""
+                    query = note_reference_query(items[idx], study_anchor) if items else ""
                     if not query:
                         msg = "No Scripture references in this note"
                         continue
@@ -1311,30 +1782,17 @@ def interact(win, s, initial_query=""):
                         continue
                     parent_study = items, study_terms, idx
                     citation_summary = str(SearchCounts.from_highlights(hits))
-                    items, idx, mode = hits, 0, "RESULTS"
+                    items, idx, offset, mode = hits, 0, 0, "RESULTS"
                 elif key in ENTER and mode == "STUDY" and items:
                     if (
                         isinstance(study_terms[idx], dict)
                         and "alignment" in study_terms[idx]
                     ):
-                        from lexpane import show
-
-                        target = show(
-                            win,
-                            s.db,
-                            s.k,
-                            study_terms[idx]["alignment"],
-                            version=s.versions[0],
-                            available=s.keys,
-                            scope=s.scope,
-                            set_scope=s.set_scope,
-                            palette=palette,
-                            preview=s.occurrence_preview,
+                        lexical_panel = LexicalPanel(
+                            s.k, previous_view.copy(),
+                            aligned=study_terms[idx]["alignment"],
                         )
-                        if target is not None:
-                            s.accept_occurrence(target)
-                            opened_bookmark = None
-                            mode, offset = "NORMAL", 0
+                        mode = "LEX"
                         continue
                     parent_study = items, study_terms, idx
                     selected = study_terms[idx]
@@ -1395,8 +1853,10 @@ def interact(win, s, initial_query=""):
                         mode, idx = "HELP", 0
                         continue
                     if cmd in ("his", "hist", "history") and not arg:
-                        items = [*s.forward, (s.versions, s.k, s.visited_at), *reversed(s.back)]
-                        mode, idx = "HISTORY", len(s.forward)
+                        forward = s.verse_jumps(s.forward)
+                        items = [*forward, (s.versions, s.k, s.visited_at), *reversed(s.verse_jumps(s.back))]
+                        mode, idx = "HISTORY", len(forward)
+                        history_current = idx
                         continue
                     if cmd in ("versions", "v") and not arg:
                         items = [
@@ -1409,6 +1869,63 @@ def interact(win, s, initial_query=""):
                     if cmd in ("versions", "v", "use"):
                         vs = [edition(s.db, v.strip()) for v in arg.split(",")]
                         s.jump(vs, s.k)
+                    elif cmd == "note":
+                        if arg:
+                            raise ValueError(":note edits the current verse’s personal note")
+                        msg = edit_personal_note()
+                    elif cmd == "notes":
+                        scope = scope_reference(arg, s.k)
+                        items = study_workspace.personal_notes(s.db, library_path, scope)
+                        mode, idx, offset, buf = "NOTES", 0, 0, ""
+                        continue
+                    elif cmd == "list":
+                        action, _, name = arg.strip().partition(" ")
+                        name = name.strip()
+                        if action == "add" and name:
+                            added = study_workspace.append_verses(s.db, name, verses_to_save())
+                            if prompt_origin and prompt_origin.mode in ("VISUAL", "RESULTS"):
+                                restore_prompt_origin()
+                            else:
+                                mode, offset = "NORMAL", 0
+                            msg = f"Added {added} to {name}"
+                            continue
+                        if action == "export" and name:
+                            name, separator, target = name.partition(" > ")
+                            text = study_workspace.list_markdown(s.db, name.strip())
+                            if separator:
+                                path = Path(target.strip()).expanduser()
+                                with path.open("x", encoding="utf-8") as output:
+                                    output.write(text)
+                                msg = f"Exported {path}"
+                            else:
+                                copy_to_clipboard(text)
+                                msg = f"Copied {name} as Markdown"
+                        elif not action:
+                            items = study_workspace.named_entries(s.db, "verse-list")
+                            mode, idx, offset = "LISTS", 0, 0
+                            continue
+                        else:
+                            buf = name if action == "open" and name else arg.strip()
+                            items, idx, offset, mode = (
+                                study_workspace.verse_list(s.db, buf), 0, 0, "VERSE LIST"
+                            )
+                            continue
+                    elif cmd == "session":
+                        action, _, name = arg.strip().partition(" ")
+                        name = name.strip()
+                        if action == "save" and name:
+                            s.save_session(name, s.result_query)
+                            if prompt_origin and prompt_origin.mode == "RESULTS":
+                                restore_prompt_origin()
+                            else:
+                                mode, offset = "NORMAL", 0
+                            msg = f"Saved study session: {name}"
+                        elif action:
+                            resume_session(name if action == "open" and name else arg.strip())
+                        else:
+                            items = study_workspace.named_entries(s.db, "session")
+                            mode, idx, offset = "SESSIONS", 0, 0
+                        continue
                     elif cmd in ("import", "export") and not arg:
                         curses.def_prog_mode()
                         curses.endwin()
@@ -1423,6 +1940,26 @@ def interact(win, s, initial_query=""):
                         bookmark_rows = bookmarks(s.db)
                         bookmark_locations = {(version, k) for k, version, _ in bookmark_rows}
                         has_personal_note.cache_clear()
+                    elif cmd == "rec":
+                        import webbrowser
+                        from urllib.parse import quote
+
+                        if arg:
+                            raise ValueError(":rec opens the current verse")
+                        reference = label(s.k)
+                        if open_recovery_app(s.k, recovery_app_verse):
+                            recovery_app_verse = s.k
+                            msg = f"Holy Bible · {reference}"
+                        else:
+                            # The verse requester treats a bare query as its initial reference.
+                            url = "https://text.recoveryversion.bible/list/?" + quote(reference)
+                            try:
+                                opened = webbrowser.open_new_tab(url)
+                            except webbrowser.Error as error:
+                                raise ValueError(str(error)) from error
+                            if not opened:
+                                raise ValueError(f"Could not open browser: {url}")
+                            msg = f"Recovery Version · {reference}"
                     elif cmd == "show":
                         import webbrowser
                         from urllib.parse import urlencode
@@ -1483,6 +2020,7 @@ def interact(win, s, initial_query=""):
                         s.sort = arg
                         msg = f"Search order: {arg}"
                     elif cmd == "lookup":
+                        study_anchor = None
                         entries = study.lookup(s.db, arg)
                         items = [" | ".join(row) for row in entries]
                         study_terms = [(arg, row[0]) for row in entries]
@@ -1571,45 +2109,28 @@ def interact(win, s, initial_query=""):
                 bookmark_rows = bookmarks(s.db)
                 bookmark_locations = {(version, k) for k, version, _ in bookmark_rows}
                 items, idx, mode = bookmark_rows, 0, "BOOKMARKS"
-            elif key in ("m", " ") and mode == "NORMAL":
+            elif key == " " and mode == "NORMAL":
+                msg = edit_personal_note()
+            elif key == "m" and mode == "NORMAL":
                 for version in s.versions:
                     row = next(passage(s.db, version, (s.k, s.k)), None)
                     if row is not None:
                         break
                 if row is None:
                     raise ValueError("Verse unavailable")
-                if key == "m":
-                    added = toggle_bookmark(s.db, version, s.k)
-                    bookmark_rows = bookmarks(s.db)
-                    bookmark_locations = {(version, k) for k, version, _ in bookmark_rows}
-                    msg = "Bookmark added" if added else "Bookmark removed"
-                else:
-                    text = f"{label(s.k)} [{version}] {row[1]}"
-                    try:
-                        msg = edit_in_vim(win, s.db, text, note=(version, s.k))
-                    finally:
-                        has_personal_note.cache_clear()
+                added = toggle_bookmark(s.db, version, s.k)
+                bookmark_rows = bookmarks(s.db)
+                bookmark_locations = {(version, k) for k, version, _ in bookmark_rows}
+                msg = "Bookmark added" if added else "Bookmark removed"
             elif key == "L" or (key == "o" and s.occurrences is not None):
-                from lexpane import show
-
                 resume = s.occurrences if key == "o" else None
-                target = show(
-                    win,
-                    s.db,
+                lexical_panel = LexicalPanel(
                     s.hits[s.hit][0] if resume is not None else s.k,
-                    version=s.versions[0],
-                    available=s.keys,
-                    scope=s.scope,
-                    set_scope=s.set_scope,
-                    palette=palette,
+                    previous_view.copy(),
                     resume=resume,
                     resume_position=s.occurrence_position,
-                    preview=s.occurrence_preview,
                 )
-                if target is not None:
-                    s.accept_occurrence(target)
-                    opened_bookmark = None
-                    offset = 0
+                mode = "LEX"
             elif key == "q":
                 return
             elif key in ("J", "K"):
@@ -1627,8 +2148,6 @@ def interact(win, s, initial_query=""):
                 s.jump(
                     s.versions, s.keys[s.resolve(str(n))] if numbered else s.keys[-1]
                 )
-            elif key in ("\x0f", "\t"):
-                s.history(key == "\x0f")
             elif key in ("u", "\x12"):
                 undoing = key == "u"
                 source, destination = (
@@ -1731,6 +2250,7 @@ def interact(win, s, initial_query=""):
                             0, min(last, word + (n if key == "w" else -n))
                         )
             elif key in ENTER:
+                study_anchor = s.k
                 entries = study.annotations(
                     s.db, s.versions[0], s.k, None if word is None else word + 1
                 )
@@ -1760,8 +2280,17 @@ def interact(win, s, initial_query=""):
         except (ValueError, OSError) as error:
             msg = str(error)
         finally:
+            if mode in ("COMMAND", "SEARCH"):
+                if previous_view.mode != mode:
+                    prompt_origin = previous_view.copy()
+            elif mode != "LEX":
+                origin = prompt_origin if previous_view.mode in ("COMMAND", "SEARCH") else None
+                prompt_origin = None
+                record_action(
+                    origin or previous_view, previous_location, previous_timestamp, previous_jump
+                )
             if previous_location is not None and previous_location != (s.versions, s.k):
-                if s.visited_at == previous_timestamp and key not in ("\x0f", "\t"):
+                if s.visited_at == previous_timestamp:
                     s.visited_at = navigation_timestamp()
                 s.undo_locations.append(previous_location)
                 s.redo_locations.clear()

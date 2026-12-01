@@ -222,23 +222,33 @@ def _note_citation_pattern():
     start = rf"{_citation_books()}\.?\s*{verse}"
     # A comma can introduce a verse number or a grouped number in the prose.
     comma = r",\s*(?![0-9]{1,3},[0-9]{3}(?![0-9]))"
+    number = r"[0-9]{1,3}"
+    relative = rf"{number}(?:{dash}{number})?"
     return re.compile(
-        rf"(?<!\w){start}"
+        rf"(?<!\w)(?:{start}"
         rf"(?:{dash}(?:{start}|{end}))?"
-        rf"(?:\s*(?:{comma}{end}|;\s*{verse})(?:{dash}{end})?)*(?!\w)",
+        rf"(?:\s*(?:{comma}{end}|;\s*{verse})(?:{dash}{end})?)*"
+        rf"|vv?\.\s*(?P<relative>{relative}(?:\s*{comma}{relative})*))"
+        rf"(?!\w)",
         re.IGNORECASE,
     )
 
 
-def note_reference_query(text):
+def note_reference_query(text, anchor=None):
     """Return a reference search for citations in their order of appearance."""
     references = []
     for citation in _note_citation_pattern().finditer(text):
+        reference = citation[0]
+        if citation["relative"] is not None:
+            if anchor is None:
+                continue
+            b, chapter, _ = parts(anchor)
+            reference = f"{names[b]} {chapter}:{citation['relative']}"
         try:
-            search_ranges("ref:" + citation[0])
+            search_ranges("ref:" + reference)
         except ValueError:
             continue
-        references.append(citation[0])
+        references.append(reference)
     return "ref: " + "; ".join(references) if references else ""
 
 

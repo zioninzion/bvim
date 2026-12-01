@@ -1,7 +1,11 @@
 """Curses lexical overlay. The reader owns passage navigation and its jump list."""
 
+from __future__ import annotations
+
 import curses
 from bisect import bisect_left
+from dataclasses import dataclass
+from typing import NamedTuple
 
 import lexical
 from layout import cells, width, wrap
@@ -17,7 +21,8 @@ HELP = [
     "j/k, w/b or Up/Down  move",
     "Home/End  first/last; PgUp/PgDn  page",
     "Counts, gg/G, Ctrl-D/U, Ctrl-F/B, u/Ctrl-R  navigate lists",
-    "i  compact / interlinear; Tab  cycle installed source editions",
+    "i  compact / interlinear; s  cycle installed source editions",
+    "Ctrl-O / Ctrl-I  go back or forward through reader and pane jumps",
     "Enter/l/Right  definition or open passage",
     "o  occurrences from words or definition",
     ":sc or :scope REF  limit concordance (. book, .. chapter, bare clears)",
@@ -29,6 +34,38 @@ HELP = [
 
 class QuitReader(Exception):
     """Signal that the user requested to quit from the lexical overlay."""
+
+
+@dataclass(frozen=True)
+class JumpHistory:
+    back: bool
+
+
+class LexicalLocation(NamedTuple):
+    selected: str
+    aligned: tuple | None
+    words: list
+    pos: int
+    mode: str
+    query: str
+    interlinear: bool
+    notice: str
+    command: str | None
+    previous: tuple | None
+    occurrence_rows: object
+    detail: list
+    at: int
+    scope: str | None
+    word_navigation: ListNavigation
+    pane_navigation: ListNavigation
+    parents: list
+
+    def copy(self):
+        return self._replace(
+            word_navigation=self.word_navigation.copy(),
+            pane_navigation=self.pane_navigation.copy(),
+            parents=[(mode, at, nav.copy()) for mode, at, nav in self.parents],
+        )
 
 
 def fit_row(text, limit):
@@ -58,6 +95,8 @@ def show(
     resume=None,
     resume_position=None,
     preview=None,
+    location=None,
+    checkpoint=None,
 ):
     coverage = db.execute(
         """SELECT count(DISTINCT a.position) FROM lex_alignments a
@@ -124,7 +163,14 @@ def show(
         occurrence_rows = lexical.LemmaHits(db, token["source"], token["lemma"], scope)
         open_pane("occurrences", occurrence_rows.index_at(k, token["position"]))
 
-    if resume is not None:
+    if location is not None:
+        (
+            selected, aligned, words, pos, mode, query, interlinear, notice, command,
+            previous, occurrence_rows, detail, at, scope, word_navigation,
+            pane_navigation, parents,
+        ) = location.copy()
+        tokens, search, _ = select(selected)
+    elif resume is not None:
         mode, occurrence_rows, scope = "occurrences", resume, resume.scope
         at = (
             resume.verse_index(k)
@@ -150,7 +196,7 @@ def show(
         put(
             0,
             f"LEX  {label(k)}  {title}  ·  {mode}"
-            + ("  Tab source" if len(sources) > 1 else ""),
+            + ("  s source" if len(sources) > 1 else ""),
             curses.A_BOLD | palette.status,
         )
         page = max(1, h - 3)
@@ -258,6 +304,12 @@ def show(
                 pass
             cache[y] = value
         win.refresh()
+        if checkpoint is not None:
+            checkpoint(LexicalLocation(
+                selected, aligned, words, pos, mode, query, interlinear, notice, command,
+                previous, occurrence_rows, detail, at, scope, word_navigation,
+                pane_navigation, parents.copy(),
+            ))
         key = win.get_wch()
         if isinstance(key, int):
             key = curses.keyname(key).decode()
@@ -265,6 +317,8 @@ def show(
             raise QuitReader
         if key == "KEY_RESIZE":
             continue
+        if checkpoint is not None and key in ("\x0f", "\t"):
+            return JumpHistory(key == "\x0f")
         notice = ""
         if command is not None:
             if key == "\x1b":
@@ -351,7 +405,7 @@ def show(
         elif key == "/":
             previous = (query, words, pos)
             mode = "filter"
-        elif key == "\t" and len(sources) > 1:
+        elif (key == "s" or key == "\t" and checkpoint is None) and len(sources) > 1:
             selected = sources[(sources.index(selected) + 1) % len(sources)]
             tokens, search, words = select(selected)
             query, pos, aligned = "", 0, None

@@ -121,7 +121,7 @@ class SetupTest(unittest.TestCase):
             redirect_stdout(io.StringIO()) as output,
         ):
             self.assertFalse(setup_library.run(self.db))
-        self.assertIn("NESTLE1904 · Nestle 1904 Greek New Testament", output.getvalue())
+        self.assertRegex(output.getvalue(), r"NESTLE1904 +Nestle 1904 Greek New Testament")
         fetch.assert_called_once_with(edition.url, timeout=45)
         for ref, expected in (("John 1:1", greek), ("Mark 16:99", "Ἀμήν.")):
             rows = list(library.passage(self.db, "NESTLE1904", bounds(ref)))
@@ -233,13 +233,13 @@ class SetupTest(unittest.TestCase):
         menu, niv, esv, esv_full, _ = output.getvalue().split("Matching translations")
         self.assertNotIn("English Standard Version", menu)
         self.assertNotIn("New International Version", menu)
-        self.assertIn("ASV · American Standard Version", menu)
-        self.assertIn("DARBY · Darby Translation", menu)
-        self.assertIn("YLT · Young's Literal Translation", menu)
-        self.assertIn("NIV · New International Version (local file required)", niv)
+        self.assertRegex(menu, r"ASV +American Standard Version")
+        self.assertRegex(menu, r"DARBY +Darby Translation")
+        self.assertRegex(menu, r"YLT +Young's Literal Translation")
+        self.assertRegex(niv, r"NIV +New International Version \(local file required\)")
         for result in (esv, esv_full):
-            self.assertIn(
-                "ESV · English Standard Version (local file required)", result
+            self.assertRegex(
+                result, r"ESV +English Standard Version \(local file required\)"
             )
         self.assertEqual(library.edition(self.db), "ESV")
         network.assert_not_called()
@@ -301,4 +301,4 @@ class SetupTest(unittest.TestCase):
             install.assert_not_called()
         self.assertIn("Choose listed numbers or ascending ranges", output.getvalue())
         names = [*setup_library.TRANSLATIONS, *setup_library.lexdata.CATALOG]
-        self.assertIn("Selected: " + ", ".join(names[:11]), output.getvalue())
+        self.assertIn("Selected: " + ", ".join(names[:11]), " ".join(output.getvalue().split()))

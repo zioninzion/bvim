@@ -1,5 +1,7 @@
 """Vim-style cursor movement for selectable lists."""
 
+from bisect import bisect_right
+
 STEPS = {"j": 1, "KEY_DOWN": 1, "k": -1, "KEY_UP": -1}
 HALF_PAGES = {"\x04": 1, "\x15": -1}
 PAGES = {"\x06": 1, "KEY_NPAGE": 1, "\x02": -1, "KEY_PPAGE": -1}
@@ -12,8 +14,16 @@ class ListNavigation:
         self.back = []
         self.forward = []
 
-    def move(self, key, index, size, page):
-        """Return a row index for navigation keys, or None for other actions."""
+    def copy(self):
+        navigation = ListNavigation()
+        navigation.count = self.count
+        navigation.pending_g = self.pending_g
+        navigation.back = self.back.copy()
+        navigation.forward = self.forward.copy()
+        return navigation
+
+    def move(self, key, index, size, page, *, section_starts=()):
+        """Return a row index, optionally moving by section with brackets."""
         if len(key) == 1 and key in "0123456789":
             self.count = (self.count + key)[:6]
             return index
@@ -46,6 +56,13 @@ class ListNavigation:
             destination = index + count * max(1, page // 2) * HALF_PAGES[key]
         elif key in PAGES:
             destination = index + count * max(1, page) * PAGES[key]
+        elif key in ("[", "]") and section_starts:
+            section = bisect_right(section_starts, index) - 1
+            step = count if key == "]" else -count
+            target = max(0, min(len(section_starts) - 1, section + step))
+            if target == section:
+                return index
+            destination = section_starts[target]
         else:
             return None
 

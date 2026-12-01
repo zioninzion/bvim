@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -72,6 +75,29 @@ class BundleTest(unittest.TestCase):
             self.assertTrue(library.search(restored, ["A"], "first"))
         with self.assertRaisesRegex(ValueError, "already exist"):
             bundles.import_bundle(self.db, bundle, into=target)
+
+    def test_export_adds_zip_suffix_to_supplied_name(self):
+        requested = self.folder / "my.backup"
+        bundle = self.folder / "my.backup.zip"
+        self.assertIn(str(bundle), bundles.export_bundle(self.db, requested))
+        with ZipFile(bundle) as archive:
+            self.assertIn("manifest.json", archive.namelist())
+        with self.assertRaisesRegex(ValueError, "Bundle already exists"):
+            bundles.export_bundle(self.db, requested)
+
+    def test_export_cli_generates_a_dated_filename(self):
+        command = [sys.executable, str(Path(__file__).resolve().parents[1] / "ui.py")]
+        result = subprocess.run(
+            [*command, "bundle", "export", "--scope", "personal"],
+            cwd=self.folder,
+            env=dict(os.environ, BVIM_DB=str(self.path)),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        [bundle] = self.folder.glob("*.zip")
+        self.assertRegex(bundle.name, r"^bvim-personal-\d{8}-\d{6}-\d{6}\.zip$")
+        self.assertIn(bundle.name, result.stdout)
 
     def test_personal_merge_matches_renamed_text_and_keeps_conflicting_note(self):
         self.note(self.path, "A", "John 1:1 [A] first second\n\nImported note\n")
