@@ -221,7 +221,7 @@ The default database is `~/.local/share/bvim/library.db`. Set `BVIM_DB` to choos
 
 ```sh
 python3 -m unittest discover -s tests -v
-RCV_FIXTURE="/path/to/RcV(3).txt" python3 -m unittest discover -s tests -v
+RCV_FIXTURE="/path/to/RcV.txt" python3 -m unittest discover -s tests -v
 python3 bench.py "/path/to/ASV.txt"
 ```
 
