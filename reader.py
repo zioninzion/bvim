@@ -6,18 +6,21 @@ import curses
 import json
 import os
 import re
+import sqlite3
 import sys
 import termios
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import islice
 from pathlib import Path
 from typing import NamedTuple
 
 import bundles
 import lexical
+import pronunciations
+from search_preview import matching_rows, PreviewWorker
 import study
 import study_workspace
 import styled
@@ -32,7 +35,6 @@ from library import (
     passage,
     scopes,
     search,
-    search_counts,
     toggle_bookmark,
 )
 from listnav import ListNavigation
@@ -391,13 +393,8 @@ class State:
         self.remember_prompt("search_history", query)
 
     def preview(self, query):
-        hits = self.find(query, SEARCH_PREVIEW_LIMIT)
-        counts = (
-            SearchCounts.from_highlights(hits)
-            if len(hits) < SEARCH_PREVIEW_LIMIT
-            else search_counts(self.db, self.versions, query, self.scope)
-        )
-        return hits, counts
+        hits, counts = matching_rows(self.db, self.versions, query, self.scope, self.sort)
+        return hits[:SEARCH_PREVIEW_LIMIT], counts
 
     def set_hits(self, hits, *, query=None, text_search=False):
         self.result_summary = (
@@ -444,11 +441,11 @@ class State:
             for k, version, text in self.selected_rows(self.anchor)
         )
 
-    def save_session(self, name, query):
+    def save_session(self, name, query, display=None):
         with self.db:
             study_workspace.write_entry(self.db, "session", name, {
                 "versions": self.versions, "verse": self.k, "scope": self.scope,
-                "query": query, "sort": self.sort,
+                "query": query, "sort": self.sort, "display": display or {},
             })
 
     def open_session(self, name):
@@ -462,6 +459,8 @@ class State:
         self.scope, self.sort = scope, sort
         self.set_hits(hits, query=query)
         self.hit = next((i for i, (key, _, _) in enumerate(hits) if key == k), 0)
+
+        return saved.get("display", {})
 
     def accept(self, i):
         if self.hits:
@@ -536,7 +535,7 @@ def completions(state, buf):
     return commands + books
 
 
-def open_reader(db, versions, ref):
+def open_reader(db, versions, ref, *, mark_results=False):
     state = State(db, versions)
     query = ""
     if ref:
@@ -545,15 +544,18 @@ def open_reader(db, versions, ref):
             ref = normalize_reference(ref)
             state.i = state.resolve(ref)
             if re.search(r"\d\s*[-–—]", ref):
-                end = bisect_left(state.keys, limits[1])
-                if end == len(state.keys) or state.keys[end] != limits[1]:
+                end = bisect_right(state.keys, limits[1]) - 1
+                last = state.keys[end]
+                if last != limits[1] and not (
+                    limits[1] % 1000 == 999 and last // 1000 == limits[1] // 1000
+                ):
                     raise ValueError(f"Unavailable endpoint {label(limits[1])}")
                 state.anchor = end
     state.load_navigation()
     # ncurses reads this during initialization to distinguish Esc from arrow keys.
     os.environ.setdefault("ESCDELAY", "10")
     try:
-        curses.wrapper(terminal_reader, state, query)
+        curses.wrapper(partial(terminal_reader, mark_results=mark_results), state, query)
     except curses.error as error:
         raise ValueError(f"Terminal initialization or input failed: {error}") from error
     finally:
@@ -570,7 +572,7 @@ def open_reader(db, versions, ref):
         state.rows.cache_clear()
 
 
-def terminal_reader(win, state, query):
+def terminal_reader(win, state, query, *, mark_results=False):
     # Some terminals bind Ctrl-O to output discard even in cbreak mode.
     discard = getattr(termios, "VDISCARD", None)
     if discard is not None:
@@ -582,7 +584,11 @@ def terminal_reader(win, state, query):
                 termios.tcsetattr(fd, termios.TCSANOW, options)
         except (OSError, ValueError, termios.error):
             pass
-    interact(win, state, query)
+    worker = PreviewWorker(bundles.library_path(state.db))
+    try:
+        interact(win, state, query, worker=worker, mark_results=mark_results)
+    finally:
+        worker.close()
 
 
 class Heading(str):
@@ -617,9 +623,9 @@ HELP_SECTIONS = (
             ("o", "Reopen lexicon occurrences at the last verse visited in that list."),
             ("V", "Cycle installed translations that contain the current verse."),
             ("v, y, e", "Press v and move to select a range. Press y to copy the selected verses or e to open a copy in Vim."),
-            ("w/b, Enter", "Select a word or open linked study entries."),
+            ("w/b, Enter", "Select a word, then inspect pronunciations and linked study entries."),
             ("L", "Open offline Greek or Hebrew analysis."),
-            ("#, H, z", "Toggle verse numbers, headings, or spacing."),
+            ("#, H, z", "Toggle and remember verse numbers, headings, or spacing."),
             ("|, D", "Switch comparison layout or show wording differences."),
             ("?, Esc, q", "Open help, cancel, or quit."),
         ),
@@ -1012,7 +1018,7 @@ def preview_lines(title, text, width):
         yield from display_wrap(line, width) if line.strip() else ("",)
 
 
-def interact(win, s, initial_query=""):
+def interact(win, s, initial_query="", *, worker=None, mark_results=False):
     saved_theme = s.db.execute(
         "SELECT value FROM settings WHERE key='theme'"
     ).fetchone()
@@ -1025,6 +1031,22 @@ def interact(win, s, initial_query=""):
     if palette.background:
         win.bkgd(" ", palette.background)
     preview_summary = None
+    preview_hits = None
+    preview_request = None
+
+    def finish_preview():
+        nonlocal items, idx, msg, preview_hits, preview_summary
+        future = worker.future
+        worker.future = None
+        try:
+            preview_hits, counts = future.result()
+        except (ValueError, OSError, sqlite3.Error) as error:
+            preview_hits = None
+            msg = str(error)
+            return
+        items, idx = preview_hits[:SEARCH_PREVIEW_LIMIT], 0
+        preview_summary = str(counts)
+
     history_pos = 0
     history_choices = []
     history_current = 0
@@ -1059,12 +1081,11 @@ def interact(win, s, initial_query=""):
     citation_summary = None
     study_top, study_row, study_word = 0, 0, None
     study_navigation = ListNavigation()
-    numbers = True
     preferred_word = None
-    list_mode, list_items = None, None
+    list_mode, list_items = (mode, items) if mark_results else (None, None)
     list_navigation = ListNavigation()
     result_anchor = None
-    result_marks = set()
+    result_marks = set(range(len(items))) if mark_results else set()
     opened_search_results = None
     bookmark_rows = bookmarks(s.db)
     bookmark_locations = {(version, k) for k, version, _ in bookmark_rows}
@@ -1094,8 +1115,20 @@ def interact(win, s, initial_query=""):
                     has_personal_note.cache_clear()
         raise ValueError("Verse unavailable")
 
-    parallel = changes = expanded = False
-    headings = True
+    display = {"numbers": True, "headings": True, "expanded": False,
+                        "parallel": False, "changes": False}
+    for name, value in s.db.execute("SELECT key,value FROM settings WHERE key LIKE 'display:%'"):
+        option = name.removeprefix("display:")
+        if option in display and value in ("0", "1"):
+            display[option] = value == "1"
+
+    def verse_annotations(position=None):
+        entries = study.annotations(s.db, s.versions[0], s.k, position)
+        return (
+            [f"{kind} · {term} ({res})  {surface or ''} {morph}  {body}"
+             for term, res, kind, body, morph, surface in entries],
+            [(row[0], row[1]) for row in entries],
+        )
 
     def capture_view():
         return ReaderLocation(
@@ -1223,7 +1256,14 @@ def interact(win, s, initial_query=""):
 
     def resume_session(name):
         nonlocal mode, offset, preferred_word, opened_search_results, opened_bookmark, msg
-        s.open_session(name)
+        saved_display = s.open_session(name)
+        if isinstance(saved_display, dict):
+            restored = {key: value for key, value in saved_display.items()
+                        if key in display and type(value) is bool}
+            with s.db:
+                s.db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                                 (("display:" + key, str(int(value))) for key, value in restored.items()))
+            display.update(restored)
         opened_bookmark = None
         opened_search_results = s.hits if s.result_query is not None and s.hits else None
         mode, offset, preferred_word = "NORMAL", 0, None
@@ -1253,6 +1293,11 @@ def interact(win, s, initial_query=""):
         ]
 
     while True:
+        if worker and worker.future:
+            if mode != "SEARCH" or preview_request != (buf, s.versions, s.scope, s.sort):
+                worker.cancel()
+            elif worker.future.done():
+                finish_preview()
         if mode == "LEX":
             try:
                 browse_lexical()
@@ -1320,7 +1365,9 @@ def interact(win, s, initial_query=""):
 
         detail = ""
         panel_name = "NOTES" if mode == "NOTE FILTER" else mode
-        if mode == "SEARCH" and preview_summary is not None:
+        if mode == "SEARCH" and worker and worker.future:
+            detail = "  Searching…"
+        elif mode == "SEARCH" and preview_summary is not None:
             detail = f"  {preview_summary}"
         elif mode == "RESULTS":
             detail = f"  {citation_summary or s.result_summary}"
@@ -1467,11 +1514,11 @@ def interact(win, s, initial_query=""):
                     s,
                     i,
                     width=width,
-                    numbers=numbers,
-                    changes=changes,
-                    headings=headings,
-                    parallel=parallel,
-                    expanded=expanded,
+                    numbers=display["numbers"],
+                    changes=display["changes"],
+                    headings=display["headings"],
+                    parallel=display["parallel"],
+                    expanded=display["expanded"],
                     word=word if mode == "NORMAL" else None,
                     bookmarked=any((v, k) in bookmark_locations for v in s.versions),
                     has_note=any(has_personal_note(v, k) for v in s.versions),
@@ -1533,7 +1580,16 @@ def interact(win, s, initial_query=""):
                 except curses.error:
                     pass
         win.refresh()
-        key = win.get_wch()
+        if worker and worker.future:
+            win.timeout(30)
+            try:
+                key = win.get_wch()
+            except curses.error:
+                continue
+            finally:
+                win.timeout(-1)
+        else:
+            key = win.get_wch()
         if isinstance(key, int):
             key = curses.keyname(key).decode()
         if key == "Q" and mode not in ("COMMAND", "SEARCH", "NOTE FILTER"):
@@ -1545,6 +1601,10 @@ def interact(win, s, initial_query=""):
         ):
             traverse_history(key == "\x0f")
             continue
+        if mode == "SEARCH" and worker and worker.future and key in (*ENTER, "\x06", "\x02"):
+            finish_preview()
+            if preview_hits is None:
+                continue
         previous_view = capture_view()
         previous_jump = s.back[-1] if s.back else None
         msg = ""
@@ -1635,7 +1695,7 @@ def interact(win, s, initial_query=""):
                 or mode == "SEARCH"
                 and key in ("\x06", "\x02", *ENTER)
             ):
-                size = len(items) if mode == "STUDY" else len(lines)
+                size = len(items) if mode in ("STUDY", "SEARCH") else len(lines)
                 if mode == "HELP" and key in ("[", "]"):
                     if key == "]":
                         section = min(
@@ -1660,6 +1720,25 @@ def interact(win, s, initial_query=""):
                         study_word = max(0, min(len(study_words) - 1, target))
                         study_row = study_words[study_word][0]
                         continue
+                    if study_anchor is not None and key in ("[", "]"):
+                        forward = key == "]"
+                        count_notes = int(study_navigation.count or 1)
+                        remaining = (len(note_starts) - idx - 1 if forward else idx) if items else 0
+                        if count_notes > remaining:
+                            target = study.adjacent_note(
+                                s.db, s.versions[0], study_anchor, forward, count_notes - remaining
+                            )
+                            if target is not None:
+                                k, index = target
+                                s.jump(s.versions, k)
+                                study_anchor = k
+                                items, study_terms = verse_annotations()
+                                starts = study_layout(tuple(items), max(1, width - 2))[2]
+                                study_row = starts[index]
+                                study_word, study_top = None, study_row
+                                study_navigation = ListNavigation()
+                                continue
+                            msg = "Last annotated verse" if forward else "First annotated verse"
                     position = study_navigation.move(
                         key,
                         study_row,
@@ -1705,7 +1784,8 @@ def interact(win, s, initial_query=""):
                         min(size - 1, idx + (1 if key == "\x06" else -1)),
                     )
                 elif key in ENTER and mode == "SEARCH" and items:
-                    hits = s.find(buf)
+                    request = (buf, s.versions, s.scope, s.sort)
+                    hits = preview_hits if preview_hits is not None and preview_request == request else s.find(buf)
                     s.remember_search(buf)
                     if hits:
                         s.set_hits(hits, query=buf)
@@ -1793,6 +1873,9 @@ def interact(win, s, initial_query=""):
                             aligned=study_terms[idx]["alignment"],
                         )
                         mode = "LEX"
+                        continue
+                    if study_terms[idx] is None:
+                        msg = items[idx]
                         continue
                     parent_study = items, study_terms, idx
                     selected = study_terms[idx]
@@ -1914,7 +1997,7 @@ def interact(win, s, initial_query=""):
                         action, _, name = arg.strip().partition(" ")
                         name = name.strip()
                         if action == "save" and name:
-                            s.save_session(name, s.result_query)
+                            s.save_session(name, s.result_query, display)
                             if prompt_origin and prompt_origin.mode == "RESULTS":
                                 restore_prompt_origin()
                             else:
@@ -2066,9 +2149,17 @@ def interact(win, s, initial_query=""):
                     history_pos, history_choices = 0, []
                 if mode == "SEARCH":
                     items, idx, preview_summary = [], 0, None
+                    preview_hits = None
+                    preview_request = (buf, s.versions, s.scope, s.sort)
+                    if worker:
+                        worker.cancel()
                     if buf.strip():
-                        items, counts = s.preview(buf)
-                        preview_summary = str(counts)
+                        if worker:
+                            worker.start(s.versions, buf, s.scope, s.sort)
+                        else:
+                            preview_hits, counts = matching_rows(s.db, s.versions, buf, s.scope, s.sort)
+                            items = preview_hits[:SEARCH_PREVIEW_LIMIT]
+                            preview_summary = str(counts)
                 elif mode == "COMMAND":
                     completion_idx = 0
                     completion_options = completions(s, buf)
@@ -2214,16 +2305,13 @@ def interact(win, s, initial_query=""):
                     if s.occurrences is not None
                     else s.result_summary
                 )
-            elif key == "|":
-                parallel = not parallel
-            elif key == "D":
-                changes = not changes
-            elif key == "H":
-                headings = not headings
-            elif key == "z":
-                expanded = not expanded
-            elif key == "#":
-                numbers = not numbers
+            elif key in ("|", "D", "H", "z", "#"):
+                option = {"|": "parallel", "D": "changes", "H": "headings",
+                          "z": "expanded", "#": "numbers"}[key]
+                display[option] = not display[option]
+                with s.db:
+                    s.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                                 ("display:" + option, str(int(display[option]))))
             elif key == "V":
                 if s.cycle_version():
                     mode = "NORMAL"
@@ -2251,20 +2339,17 @@ def interact(win, s, initial_query=""):
                         )
             elif key in ENTER:
                 study_anchor = s.k
-                entries = study.annotations(
-                    s.db, s.versions[0], s.k, None if word is None else word + 1
-                )
-                items = [
-                    f"{kind} · {term} ({res})  {surface or ''} {morph}  {body}"
-                    for term, res, kind, body, morph, surface in entries
-                ]
-                study_terms = [(row[0], row[1]) for row in entries]
+                items, study_terms = verse_annotations(None if word is None else word + 1)
                 if word is not None:
                     for mapping in lexical.aligned(s.db, s.versions[0], s.k, word + 1):
                         items.append(
                             f"Original token {mapping[1]} [{mapping[0]}] · alignment: {mapping[2]}"
                         )
                         study_terms.append({"alignment": mapping})
+                    text = s.rows((s.versions[0],), s.k)[0][1]
+                    for headword, reading in pronunciations.selected(s.db, text, label(s.k), word):
+                        items.append(f"Pronunciation · {headword} · {reading}")
+                        study_terms.append(None)
                 preferred_word = None
                 study_top, study_row, study_word = 0, 0, None
                 study_navigation = ListNavigation()

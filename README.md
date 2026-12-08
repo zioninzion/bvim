@@ -60,6 +60,8 @@ The default menu offers ASV, WEB, BSB, KJV, Darby and YLT from a pinned [thiagob
 | `bvim 'Mat 3:5; John 3:16'` | Browse those references in the supplied order. Press Enter to open the selected verse. |
 | `bvim eternal life` | Browse text search results. Exact phrases rank ahead of separated terms. |
 
+Open a shared ATLCS passage with a quoted link or fragment, for example `bvim '#bible/asv/42/3/16,18'`. Install the linked translation first. A consecutive selection opens as a range, and a disjoint selection opens with the shared verses marked for copying. Whole-chapter ranges such as `Matt. 3–4` and combined readings such as `2 John & Jude` also work.
+
 Quote reference lists containing semicolons so the shell passes the whole list to bvim. The same quoting works for a shell variable:
 
 ```sh
@@ -77,9 +79,19 @@ With a verse selected in the reader, press Space or run `:note` to open its pers
 
 Enter `:notes` to browse notes across installed translations or `:notes Romans` to limit the list to Romans. Press `/` to find a phrase, `J` / `K` to scroll the selected note’s preview, and Enter to jump to its verse.
 
+## Look up pronunciations
+
+With the ATLCS checkout beside bvim, install its local pronunciation dictionary once.
+
+```sh
+bvim pronunciations ../atlcs/public/assets/bible-pronunciations.json
+```
+
+Use `w` or `b` to select a word and press Enter. The Study panel shows available pronunciations alongside annotations. Selecting any word in a multiword name opens the same pronunciation. The dictionary stays in the active library for offline use.
+
 ## Read study notes
 
-In the Study panel, press `]` or `[` to jump to the start of the next or previous note. Use `j` / `k` or the arrow keys to move through wrapped lines, `Ctrl-D` / `Ctrl-U` for half pages, and Page Down / Page Up for full pages. Use `gg` / `G` to jump to the start or end. Use `w` / `b` to highlight the next or previous word, including across lines. Prefix a motion with a count to repeat it. Enter opens the linked verses or original-language entry for the current line. Press `/` to preview the current note’s Scripture references. Use `j` / `k` to select a citation and `J` / `K` to scroll its preview. Enter opens the verse. Press `/` again or Esc to return to the same spot in the note.
+In the Study panel, press `]` or `[` to jump to the start of the next or previous note. At a verse boundary the reader continues to the next or previous annotated verse in the primary edition, skipping verses without notes. Counts work across verses, and Ctrl-O returns to the previous verse and note. Use `j` / `k` or the arrow keys to move through wrapped lines, `Ctrl-D` / `Ctrl-U` for half pages, and Page Down / Page Up for full pages. Use `gg` / `G` to jump to the start or end. Use `w` / `b` to highlight the next or previous word, including across lines. Prefix a motion with a count to repeat it. Enter opens the linked verses or original-language entry for the current line. Press `/` to preview the current note’s Scripture references. Use `j` / `k` to select a citation and `J` / `K` to scroll its preview. Enter opens the verse. Press `/` again or Esc to return to the same spot in the note.
 
 ## Study a verse in Greek or Hebrew
 
@@ -204,6 +216,8 @@ Verse search ignores Greek diacritics, including smooth and rough breathing mark
 | vertical bar, D | Toggle column layout or wording differences. Narrow columns fall back to stacking. |
 | `Q` | Quit from any reader panel. In text prompts, Q enters the letter. |
 | ?, `:help`, Esc, q | Open help, cancel or close, or quit. In help, use j/k to scroll and [ / ] to jump between shortcuts, prompt controls, colon commands, and common workflows. |
+
+The reader remembers verse numbers, headings, spacing, column layout, and wording differences per library. Newly saved study sessions also restore those settings.
 
 On exit, bvim saves up to 100 positions in each back, forward, undo, and redo list. Launch without a reference to resume the saved cursor and its history. Launching at a different passage counts as a new jump.
 

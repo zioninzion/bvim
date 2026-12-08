@@ -137,6 +137,23 @@ def annotations(db, version, k, position=None):
         """SELECT DISTINCT e.term,e.resource,e.kind,e.body,l.morph,l.surface
         FROM links l JOIN entries e ON e.term=l.term AND e.resource=l.resource
         WHERE l.version=? AND l.k=? AND (? IS NULL OR l.position=?)
-        ORDER BY e.resource,e.term,l.morph""",
+        ORDER BY e.resource,e.term,l.morph,l.surface""",
         (version, k, position, position),
     ).fetchall()
+
+def adjacent_note(db, version, k, forward, count):
+    """Return the target annotated verse and its note index from the nearer edge."""
+    comparison, order = (">", "ASC") if forward else ("<", "DESC")
+    rows = db.execute(f"""
+        SELECT DISTINCT l.k,l.resource,l.term,l.morph,l.surface
+        FROM links l JOIN verses v ON v.version=l.version AND v.k=l.k
+        WHERE l.version=? AND l.k {comparison} ?
+        ORDER BY l.k {order}, l.resource {order}, l.term {order},
+                 l.morph {order}, l.surface {order}
+        LIMIT ?""", (version, k, count))
+    target, index = None, 0
+    for verse, *_ in rows:
+        index = index + 1 if verse == target else 0
+        target = verse
+    if target is not None:
+        return target, index if forward else -1 - index

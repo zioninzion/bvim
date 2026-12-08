@@ -64,7 +64,7 @@ class SetupTest(unittest.TestCase):
             patch("reader.open_reader") as reader,
         ):
             ui.run(self.db, args)
-            reader.assert_called_once_with(self.db, ["local_bible"], "John 1:1")
+            reader.assert_called_once_with(self.db, ["local_bible"], "John 1:1", mark_results=False)
             self.assertEqual(library.edition(self.db, "Other"), "Other")
             self.assertIn("library setup", output.getvalue())
             self.assertIn("1. local bible.txt", output.getvalue())

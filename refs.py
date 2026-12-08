@@ -163,7 +163,7 @@ def bounds(s):
     if c and v is None and b in SINGLE_CHAPTER_BOOKS:
         c, v, ev = "1", c, short_end
     elif short_end:
-        raise ValueError(f"Specify a chapter and verse for {names[b]} ranges")
+        ec = short_end
     first = loc(b, int(c or 0), int(v or 0))
     last = loc(b, int(ec or c or 999), int(ev or v or 999))
     if last < first:
@@ -177,9 +177,14 @@ def search_ranges(query):
     explicit = query.lower().startswith("ref:")
     if explicit:
         query = query[4:].strip()
-    fields = re.split(r"([,;])", query)
+    fields = re.split(r"([,;&])", query)
     first = fields[0].strip()
     if not explicit:
+        if "&" in fields:
+            try:
+                return search_ranges("ref:" + query)
+            except ValueError:
+                return None
         if not re.match(r"^[1-3]?\s*[A-Za-z][A-Za-z ._-]*?\s*\d", first):
             return None
         if not re.search(r"\d\s*[:.]\s*\d", first):
@@ -261,7 +266,7 @@ def launch_target(value):
     if value.lower().startswith("ref:"):
         return None, value
     query = value
-    if not re.search("[,;]", value):
+    if not re.search("[,;&]", value):
         # Accept adjacent complete references such as "Mat 3:5 1 Cor 14:26".
         refs = []
         start = 0
@@ -275,10 +280,29 @@ def launch_target(value):
             start = gap.end()
         if refs:
             query = "; ".join([*refs, value[start:]])
-    if "," in query or ";" in query:
+    if re.search("[,;&]", query):
         try:
             search_ranges("ref:" + query)
             return None, query if search_ranges(query) else "ref:" + query
         except ValueError:
             pass
     return None, value
+
+
+def atlcs_passage(value):
+    """Decode an ATLCS share fragment locally, including one inside a web URL."""
+    from urllib.parse import urlsplit
+
+    if not (value.startswith("#bible/") or
+            value.startswith(("https://", "http://")) and "#bible/" in value):
+        return None
+    fragment = urlsplit(value).fragment
+    match = re.fullmatch(
+        r"bible/([a-z]+)/(0|[1-9][0-9]?)/([1-9][0-9]{0,2})/"
+        r"([1-9][0-9]{0,2}(?:,[1-9][0-9]{0,2}){0,175})", fragment
+    )
+    if not match or int(match[2]) >= len(names):
+        raise ValueError("Invalid ATLCS Bible link")
+    version, index, chapter, selection = match.groups()
+    verses = sorted(set(map(int, selection.split(","))))
+    return version, [loc(int(index) + 1, int(chapter), verse) for verse in verses]

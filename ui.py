@@ -8,7 +8,7 @@ from contextlib import closing
 import lexical
 import library
 import study
-from refs import bounds, label, launch_target, names, parts
+from refs import atlcs_passage, bounds, label, launch_target, names, parts, search_ranges
 
 
 def record(k, version, text):
@@ -60,6 +60,8 @@ def parser():
     loader.add_argument("--dry-run", action="store_true")
     sub.add_parser("history")
     sub.add_parser("reindex")
+    pronunciation = sub.add_parser("pronunciations", help="install a local ATLCS pronunciation dictionary")
+    pronunciation.add_argument("file")
     i = sub.add_parser("import")
     i.add_argument("file", type=Path)
     i.add_argument("--name", required=True)
@@ -113,7 +115,7 @@ def parser():
     return p, sub.choices
 
 
-def run_tui(db, versions=None, value=""):
+def run_tui(db, versions=None, value="", *, mark_results=False):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ValueError("Interactive reader requires a terminal. Use bvim read REF.")
     if not db.execute("SELECT 1 FROM editions LIMIT 1").fetchone():
@@ -131,14 +133,38 @@ def run_tui(db, versions=None, value=""):
             selected = [v for v in json.loads(saved[0]) if v in installed] or selected
     import reader
 
-    reader.open_reader(db, selected, value)
+    reader.open_reader(db, selected, value, mark_results=mark_results)
     return 0
 
 
 def run(db, a):
     cmd = a.cmd
+    mark_results = False
+    if cmd in ("read", "tui", "compare", "search"):
+        shared = atlcs_passage(" ".join(a.input))
+        if shared:
+            version, keys = shared
+            try:
+                version = library.edition(db, version)
+            except ValueError:
+                raise ValueError(f"Install {version.upper()} with bvim setup to open this ATLCS link") from None
+            if a.versions and a.versions.casefold() != version.casefold():
+                raise ValueError(f"This link specifies {version}. Omit --versions to open it.")
+            present = {k for k, _ in library.passage(db, version, (keys[0], keys[-1]))}
+            for k in keys:
+                if k not in present:
+                    raise ValueError(f"{label(k)} is unavailable in {version}")
+            mark_results = len(keys) > 1 and keys[-1] - keys[0] + 1 != len(keys)
+            reference = "; ".join(map(label, keys)) if mark_results else label(keys[0])
+            if len(keys) > 1 and not mark_results:
+                reference += "-" + str(keys[-1] % 1000)
+            a.input, a.versions = [reference], version
     if cmd == "tui":
-        return run_tui(db, a.versions, " ".join(a.input))
+        return run_tui(db, a.versions, " ".join(a.input), mark_results=mark_results)
+    if cmd == "pronunciations":
+        import pronunciations
+        print(f"{pronunciations.install(db, a.file)} pronunciation headwords installed")
+        return 0
     if cmd == "setup":
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise ValueError("Library setup requires an interactive terminal.")
@@ -326,12 +352,12 @@ def run(db, a):
             emit(rows, a.format)
             return 0 if rows else 1
         else:
-            for ref in value.split(";"):
-                limits = bounds(ref)
+            ranges = search_ranges("ref:" + value.removeprefix("ref:"))
+            for limits in ranges:
                 results = {v: dict(library.passage(db, v, limits)) for v in versions}
                 keys = sorted(set().union(*results.values()))
                 if not keys:
-                    raise ValueError(f"No installed verses at {ref}")
+                    raise ValueError(f"No installed verses at {value}")
                 for edge in limits:
                     if edge % 1000 not in (0, 999) and edge not in keys:
                         raise ValueError(f"Unavailable endpoint {label(edge)}")
@@ -363,7 +389,7 @@ def parse_args(argv):
         else:
             read_args = p.parse_args(["read", *argv])
             passage, query = launch_target(" ".join(read_args.input))
-            if passage is None:
+            if passage is None and not atlcs_passage(" ".join(read_args.input)):
                 argv = ["search", query, "--format", read_args.format]
                 if read_args.versions:
                     argv.extend(["--versions", read_args.versions])
@@ -374,8 +400,8 @@ def parse_args(argv):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    args = parse_args(argv) if argv else None
     try:
+        args = parse_args(argv) if argv else None
         with closing(library.connect()) as db:
             return run(db, args) if args is not None else run_tui(db)
     except KeyboardInterrupt:

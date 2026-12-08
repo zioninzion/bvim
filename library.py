@@ -376,9 +376,11 @@ def _fts_rows(db, versions, query, scope, limit, highlight, sort):
 
 def _highlighted(text, markup):
     marked = styled.from_fts(markup)
-    if isinstance(marked, styled.MatchedText):
-        return styled.MatchedText(text, greek.source_spans(text, marked, marked.spans))
-    return text
+    if not isinstance(marked, styled.MatchedText):
+        return text
+    if marked == text:
+        return marked
+    return styled.MatchedText(text, greek.source_spans(text, marked, marked.spans))
 
 
 def _substring_query(query):
@@ -473,9 +475,11 @@ def _search_with_substrings(
             results[key] = text
         elif highlight:
             previous = results[key]
-            spans = sorted(
-                (*getattr(previous, "spans", ()), *getattr(text, "spans", ()))
-            )
+            old_spans = getattr(previous, "spans", ())
+            new_spans = getattr(text, "spans", ())
+            if old_spans == new_spans:
+                continue
+            spans = sorted((*old_spans, *new_spans))
             merged = []
             for start, end in spans:
                 if merged and start < merged[-1][1]:
@@ -497,4 +501,4 @@ def scopes(scope):
         return [(0, 67000000)]
     if scope.upper() in ("OT", "NT"):
         return [(0, 39999999)] if scope.upper() == "OT" else [(40000000, 66999999)]
-    return [bounds(ref) for ref in scope.split(";")]
+    return search_ranges("ref:" + scope)

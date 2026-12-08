@@ -70,6 +70,81 @@ class ReaderTest(unittest.TestCase):
             check=False,
         )
 
+    def test_shared_reference_examples(self):
+        examples = json.loads((ROOT / "tests/fixtures/reader-passages.json").read_text())
+        corpus = sorted({bounds(ref)[0] for _, expected in examples for ref in expected})
+        for query, expected in examples:
+            matched = [label(k) for lo, hi in search_ranges(query)
+                       for k in corpus if lo <= k <= hi]
+            self.assertEqual(matched, expected, query)
+
+    def test_atlcs_launch_preserves_edition_and_disjoint_selection(self):
+        self.f.write_text("John 3:16 first\nJohn 3:17 middle\nJohn 3:18 last")
+        library.install(self.db, self.f, "ASV")
+        link = "https://example.test/#bible/asv/42/3/16,18"
+        result = self.cli(link)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [b"John 3:16 [ASV] first", b"John 3:18 [ASV] last"])
+        self.assertIn(b"Install KJV", self.cli(link.replace("asv", "kjv")).stderr)
+        self.assertIn(b"John 3:19 is unavailable", self.cli(link + ",19").stderr)
+        import ui
+        def terminal(run, state, query):
+            run(Screen("yQ", (12, 80)), state, query)
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+             patch("reader.curses.wrapper", side_effect=terminal), patch.object(curses, "curs_set"), \
+             patch("reader.copy_to_clipboard") as copy:
+            ui.run(self.db, ui.parse_args([link]))
+        copy.assert_called_once_with(result.stdout.decode().strip())
+
+    def test_study_brackets_cross_verse_boundaries_and_restore_origin(self):
+        fixture = self.path.with_suffix(".jsonl")
+        refs = [("a", "Genesis 1:1"), ("b", "John 3:16"), ("c", "John 3:16"), ("d", "John 4:1")]
+        fixture.write_text("\n".join(json.dumps({"term": term, "kind": "cross-reference",
+            "body": "body", "references": [{"ref": ref, "version": "A"}]}) for term, ref in refs))
+        study.load(self.db, fixture, "notes", "fixture", "test")
+        for start, motions, verse, term in [
+            ("Genesis 1:1", "2]", "John 3:16", "c"),
+            ("John 3:16", "2]", "John 4:1", "d"),
+            ("John 3:17", "[", "John 3:16", "c"),
+            ("John 4:1", "2[", "John 3:16", "b"),
+            ("John 3:16", "]][\x0f", "John 4:1", "d"),
+            ("John 3:16", "99]", "John 4:1", "d"),
+        ]:
+            with self.subTest(start=start,motions=motions), patch.object(curses,"curs_set"):
+                state = State(self.db, ["A"], start)
+                screen = Screen("\n" + motions + "Q", (12, 80))
+                interact(screen, state)
+                self.assertEqual(label(state.k), verse)
+                self.assertTrue(any(f" · {term} " in line and attr & curses.A_REVERSE
+                                    for line, attr in screen.rows.values()))
+
+    def test_pronunciation_in_word_inspector(self):
+        import pronunciations
+        fixture = self.path.with_suffix(".json")
+        fixture.write_text(json.dumps([["Abel Beth Maacah", ["A B M", "variant"]],
+                                       ["Lot", ["laht"]]]))
+        self.assertEqual(self.cli("pronunciations", str(fixture)).returncode, 0)
+        for index in range(3):
+            self.assertEqual(pronunciations.selected(self.db, "Abel Beth Maacah.", "Genesis 1:1", index),
+                             [("Abel Beth Maacah", "A B M / variant")])
+        self.assertFalse(pronunciations.selected(self.db, "cast a lot", "Genesis 1:1", 2))
+        self.f.write_text("Gen 1:1 Lot heard")
+        library.install(self.db, self.f, "P")
+        with patch.object(curses, "curs_set"):
+            screen = Screen("w\n\nQ", (12, 80))
+            interact(screen, State(self.db, ["P"]))
+        self.assertIn("Pronunciation · Lot · laht", screen.output)
+
+    def test_display_settings_restore_on_restart_and_named_session(self):
+        with patch.object(curses, "curs_set"):
+            interact(Screen("#Hz|D:session save Reading\nQ", (12, 80)), State(self.db, ["A"]))
+            with patch("reader.verse_lines", wraps=__import__("reader").verse_lines) as render:
+                interact(Screen("#:session Reading\nQ", (12, 80)), State(self.db, ["A"]))
+            for call in (render.call_args_list[0], render.call_args_list[-1]):
+                layout = call.kwargs
+                self.assertFalse(layout["numbers"] or layout["headings"])
+                self.assertTrue(layout["changes"] and layout["expanded"] and layout["parallel"])
+
     def test_cycle_translations_at_current_verse(self):
         self.f.write_text("Gen 1:1 only Genesis\n")
         library.install(self.db, self.f, "B")
@@ -1118,6 +1193,35 @@ class ReaderTest(unittest.TestCase):
         self.assertIn((4, 2, "life"), matched)
         self.assertNotIn((8, 0, "life and"), matched)
         self.assertEqual(state.rows(("A",), state.k)[0][1], "eternal life")
+
+    def test_replacing_an_active_preview_interrupts_the_old_query(self):
+        from threading import Event
+        from search_preview import PreviewWorker
+
+        started = Event()
+        real_search = library.search
+
+        def slow_search(db, versions, query, *args, **kwargs):
+            if query == "obsolete":
+                started.set()
+                db.execute("""WITH RECURSIVE numbers(n) AS (
+                    VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<100000000
+                ) SELECT sum(n) FROM numbers""").fetchone()
+            return real_search(db, versions, query, *args, **kwargs)
+
+        worker = PreviewWorker(self.path)
+        try:
+            with patch.object(library, "search", side_effect=slow_search):
+                worker.start(("A",), "obsolete", None, "exact")
+                old = worker.future
+                self.assertTrue(started.wait(timeout=3))
+                worker.start(("A",), "eternal life", None, "exact")
+                hits, counts = worker.future.result(timeout=3)
+                self.assertEqual((len(hits), counts.verses), (1, 1))
+                with self.assertRaisesRegex(sqlite3.OperationalError, "interrupt"):
+                    old.result()
+        finally:
+            worker.close()
 
     def test_full_search_totals(self):
         self.f.write_text(
