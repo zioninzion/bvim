@@ -160,6 +160,37 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual([row[:2] for row in state.forward], [(("A",), verse)])
         self.assertEqual((state.versions, state.k), (("C",), verse))
 
+    def test_compare_verse_pages_keep_active_translation_and_restore_reader(self):
+        for version, ref, text in [
+            ("B", "John 3:16", "second edition"),
+            ("C", "John 3:16", "current edition"),
+            ("D", "Genesis 1:1", "different verse"),
+        ]:
+            self.f.write_text(f"{ref} {text}\n")
+            library.install(self.db, self.f, version)
+        state = State(self.db, ["C", "B"], "John 3:16")
+        screen = Screen("wwcl\x1b\x0f\tQ", (8, 60))
+        with patch.object(curses, "curs_set"):
+            interact(screen, state)
+        compared = [line for line in screen.output if "│" in line]
+        self.assertEqual([re.findall(r"\[(\w+)\]", line) for line in compared],
+                         [["C", "B"], ["C", "A"], ["C", "A"]])
+        self.assertTrue(screen.rows[7][0].startswith("Word 2: edition"))
+        self.assertEqual((state.versions, label(state.k)), (("C", "B"), "John 3:16"))
+
+    def test_compare_narrow_screen_scroll_and_single_translation(self):
+        self.f.write_text("John 3:16 " + "long text " * 12 + "ending\n")
+        library.install(self.db, self.f, "B")
+        state = State(self.db, ["A"], "John 3:16")
+        screen = Screen("c" + "j" * 20 + "\x1bjcQ", (5, 24))
+        with patch.object(curses, "curs_set"):
+            interact(screen, state)
+        self.assertIn("[A] eternal life", screen.output)
+        self.assertTrue(any(line.startswith("[B] long text") for line in screen.output))
+        self.assertTrue(any("ending" in line for line in screen.output))
+        self.assertTrue(screen.rows[0][0].startswith("NORMAL  John 3:17"))
+        self.assertTrue(screen.rows[4][0].startswith("Only one installed"))
+
     def test_versions_picker_switches_and_retains_current_verse(self):
         self.f.write_text("John 3:16 another translation\n")
         library.install(self.db, self.f, "B")
@@ -213,6 +244,27 @@ class ReaderTest(unittest.TestCase):
                 "two", "four", "four", "four", "one", "one",
             ],
         )
+
+    def test_study_enter_skips_self_link_and_opens_other_linked_verses(self):
+        fixture = self.path.with_suffix(".jsonl")
+        entries = [("first", ["John 3:16"]), ("second", ["John 3:16", "John 3:17"])]
+        fixture.write_text("\n".join(json.dumps({
+            "term": term, "kind": "cross-reference", "body": term + " note",
+            "references": [{"ref": ref, "version": "A"} for ref in refs],
+        }) for term, refs in entries))
+        study.load(self.db, fixture, "notes", "fixture", "test")
+        state = State(self.db, ["A"], "John 3:16")
+        state.set_hits(state.find("works"), query="works")
+        with patch.object(curses, "curs_set"):
+            screen = Screen("\n\nQ", (10, 70))
+            interact(screen, state)
+            self.assertTrue(screen.rows[0][0].startswith("STUDY"))
+            self.assertIn("first note", screen.rows[1][0])
+            self.assertEqual(state.result_query, "works")
+            self.assertEqual(len(state.back), 1)
+            screen = Screen("\n]\nj\nQ", (10, 70))
+            interact(screen, state)
+            self.assertEqual(label(state.k), "John 3:17")
 
     def test_search_references_in_current_study_note(self):
         query = note_reference_query("See Jn. 3:16, 17; 4:1 and 1 Cor. 13:1–3.")
@@ -324,6 +376,17 @@ class ReaderTest(unittest.TestCase):
         for ref in ("Jn 3:4-1", "Jn 2:x", "1Cor2:1000"):
             with self.assertRaises(ValueError):
                 bounds(ref)
+
+    def test_phi_alias(self):
+        for alias in ("phi", "PHI", "Phi.", "Phil", "Php"):
+            self.assertEqual(book(alias), 50)
+            self.assertEqual(bounds(f"{alias} 2"), bounds("Philippians 2"))
+            self.assertEqual(bounds(f"{alias} 4:13"), bounds("Philippians 4:13"))
+        self.assertEqual(search_ranges("phi 4:13"), [bounds("Philippians 4:13")])
+        self.assertEqual(search_ranges(note_reference_query("See Phi. 4:13.")),
+                         [bounds("Philippians 4:13")])
+        for alias in ("Phm", "Philem", "Philemon"):
+            self.assertEqual(book(alias), 57)
 
     def test_single_chapter_references(self):
         for ref in ("Jud", "Oba", "Phm", "2 Jn", "3 Jn"):

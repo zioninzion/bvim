@@ -25,7 +25,7 @@ import study
 import study_workspace
 import styled
 import themes
-from layout import columns, differences, display_wrap
+from layout import column_capacity, columns, differences, display_wrap
 from layout import width as cell_width
 from lexpane import JumpHistory, LexicalLocation, QuitReader
 from library import (
@@ -82,9 +82,15 @@ BIBLE_HUB_SECTIONS = {
 NAVIGATION_LIMIT = 100
 WORKSPACE_PANELS = {"NOTES", "NOTE FILTER", "LISTS", "VERSE LIST", "SESSIONS"}
 READER_PANELS = {
-    "BOOKMARKS", "HELP", "HISTORY", "RESULTS", "STUDY", "THEME", "VERSIONS",
+    "BOOKMARKS", "COMPARE", "HELP", "HISTORY", "RESULTS", "STUDY", "THEME", "VERSIONS",
     *WORKSPACE_PANELS,
 }
+
+
+@dataclass(frozen=True)
+class VerseComparison:
+    origin: ReaderLocation
+    rows: list
 
 
 @dataclass(frozen=True)
@@ -112,6 +118,7 @@ class ReaderLocation(NamedTuple):
     marks: set
     results: tuple
     lexical: LexicalPanel | None
+    comparison: VerseComparison | None
 
     def copy(self):
         panel = self.lexical
@@ -233,6 +240,15 @@ class State:
             return False
         self.jump(target, self.k)
         return True
+
+    def comparison_rows(self):
+        rows = self.db.execute(
+            """SELECT name, text FROM editions CROSS JOIN verses
+               WHERE version = name AND k = ? ORDER BY name""",
+            (self.k,),
+        )
+        active = {name: i for i, name in enumerate(self.versions)}
+        return sorted(rows, key=lambda row: active.get(row[0], len(active)))
 
     def restore(self, target):
         versions, k = target
@@ -622,6 +638,7 @@ HELP_SECTIONS = (
             ("v, Space, y (results)", "Select a range, mark rows, or copy results."),
             ("o", "Reopen lexicon occurrences at the last verse visited in that list."),
             ("V", "Cycle installed translations that contain the current verse."),
+            ("c", "Compare this verse across installed translations. Use h/l for more columns, j/k to scroll, and Esc to return."),
             ("v, y, e", "Press v and move to select a range. Press y to copy the selected verses or e to open a copy in Vim."),
             ("w/b, Enter", "Select a word, then inspect pronunciations and linked study entries."),
             ("L", "Open offline Greek or Hebrew analysis."),
@@ -1091,6 +1108,7 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
     bookmark_locations = {(version, k) for k, version, _ in bookmark_rows}
     opened_bookmark = None
     lexical_panel = None
+    comparison = None
     library_path = Path(s.db.execute("PRAGMA database_list").fetchone()[2])
 
     @lru_cache(maxsize=512)
@@ -1144,6 +1162,7 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
              s.highlights, s.occurrences, s.occurrence_position,
              opened_search_results, opened_bookmark),
             lexical_panel,
+            comparison,
         )
 
     def restore_view(view):
@@ -1153,11 +1172,11 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
         nonlocal study_terms, study_anchor, parent_study, citation_summary
         nonlocal study_top, study_row, study_word, study_navigation
         nonlocal list_mode, list_items, list_navigation, result_marks, result_anchor
-        nonlocal opened_search_results, opened_bookmark, lexical_panel
+        nonlocal opened_search_results, opened_bookmark, lexical_panel, comparison
         (
             mode, items, idx, offset, preferred_word, s.anchor, msg,
             prompt, study_state, study_navigation, list_navigation,
-            result_marks, results, lexical_panel,
+            result_marks, results, lexical_panel, comparison,
         ) = view.copy()
         (
             buf, preview_summary, completion_idx, completion_options, history_pos,
@@ -1175,7 +1194,7 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
         list_mode, list_items = mode, HELP if mode == "HELP" else items
 
     def traverse_history(back):
-        nonlocal mode, offset, preferred_word, pending, count, msg, lexical_panel
+        nonlocal mode, offset, preferred_word, pending, count, msg, lexical_panel, comparison
         if not (s.back if back else s.forward):
             msg = f"No {'earlier' if back else 'later'} jump"
             if lexical_panel is not None:
@@ -1188,6 +1207,7 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
         pending = count = ""
         if target is None:
             mode, offset, preferred_word, msg, lexical_panel = "NORMAL", 0, None, "", None
+            comparison = None
         else:
             restore_view(target)
         if previous != (s.versions, s.k):
@@ -1392,7 +1412,19 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
             if result_anchor is not None
             else range(0)
         )
-        if mode == "STUDY":
+        if mode == "COMPARE":
+            line_width = max(1, width - 1)
+            per_page = max(1, column_capacity(line_width) - 1)
+            rows = comparison.rows
+            last_page = (len(rows) - 2) // per_page
+            idx = min(idx, last_page)
+            start = 1 + idx * per_page
+            lines = list(columns([rows[0], *rows[start:start + per_page]], line_width))
+            max_offset = max(0, len(lines) - page_rows)
+            offset = min(offset, max_offset)
+            for y, line in enumerate(lines[offset:offset + page_rows], 1):
+                put(y, line)
+        elif mode == "STUDY":
             study_rows, study_words, note_starts = study_layout(
                 tuple(items), max(1, width - 2)
             )
@@ -1543,6 +1575,12 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
             default_footer = "j/k move  Enter jump  Esc close  Q quit"
         if mode == "VERSIONS":
             default_footer = "j/k move  Enter switch  Esc close"
+        if mode == "COMPARE":
+            default_footer = "Esc close"
+            if last_page:
+                default_footer += f"  h/l page {idx + 1}/{last_page + 1}"
+            if max_offset:
+                default_footer += "  j/k scroll"
         if mode == "BOOKMARKS":
             default_footer = "j/k move  Enter open  Esc close"
         if mode == "NOTES":
@@ -1611,6 +1649,18 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
         previous_location = s.versions, s.k
         previous_timestamp = s.visited_at
         try:
+            if mode == "COMPARE":
+                if key in ("\x1b", "q", "c"):
+                    restore_view(comparison.origin)
+                elif key in ("h", "KEY_LEFT", "l", "KEY_RIGHT"):
+                    step = -1 if key in ("h", "KEY_LEFT") else 1
+                    page = max(0, min(last_page, idx + step))
+                    if idx != page:
+                        idx, offset = page, 0
+                elif key in ("j", "KEY_DOWN", "k", "KEY_UP"):
+                    step = 1 if key in ("j", "KEY_DOWN") else -1
+                    offset = max(0, min(max_offset, offset + step))
+                continue
             if mode == "NOTE FILTER":
                 if key in (*ENTER, "\x1b"):
                     mode = "NOTES"
@@ -1877,13 +1927,20 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
                     if study_terms[idx] is None:
                         msg = items[idx]
                         continue
-                    parent_study = items, study_terms, idx
                     selected = study_terms[idx]
                     if isinstance(selected, dict):
                         hits = s.linked_verses(selected["strong"], original=True)
                     else:
                         term, res = selected
                         hits = s.linked_verses(term, res)
+                    if study_anchor is not None:
+                        if not hits:
+                            msg = "No linked verses in the current scope"
+                            continue
+                        if len(hits) == 1 and hits[0][0] == study_anchor:
+                            msg = "This entry links only to the current verse"
+                            continue
+                    parent_study = items, study_terms, idx
                     s.set_hits(hits)
                     items, idx, mode = hits, 0, "RESULTS"
                     msg = f"{len(hits)} linked verses"
@@ -2196,6 +2253,14 @@ def interact(win, s, initial_query="", *, worker=None, mark_results=False):
                 offset = 0
             if key in ("g", "'"):
                 pending = key
+            elif key == "c" and mode == "NORMAL":
+                rows = s.comparison_rows()
+                if len(rows) < 2:
+                    restore_view(previous_view)
+                    msg = "Only one installed translation contains this verse"
+                else:
+                    comparison = VerseComparison(previous_view.copy(), rows)
+                    mode, idx, offset = "COMPARE", 0, 0
             elif key == "M" and mode == "NORMAL":
                 bookmark_rows = bookmarks(s.db)
                 bookmark_locations = {(version, k) for k, version, _ in bookmark_rows}

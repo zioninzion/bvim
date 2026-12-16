@@ -71,10 +71,18 @@ def display_wrap(text, limit):
         offset += len(line)
 
 
+COLUMN_SEPARATOR = "  │  "
+MIN_COLUMN_WIDTH = 20
+
+
+def column_capacity(limit):
+    return (limit + len(COLUMN_SEPARATOR)) // (MIN_COLUMN_WIDTH + len(COLUMN_SEPARATOR))
+
+
 def columns(rows, limit):
-    sep = "  │  "
+    sep = COLUMN_SEPARATOR
     size = (limit - (len(rows) - 1) * len(sep)) // len(rows)
-    if size < 20:
+    if len(rows) > column_capacity(limit):
         for v, t in rows:
             yield from display_wrap(styled.join((f"[{v}] ", t)), limit)
     else:

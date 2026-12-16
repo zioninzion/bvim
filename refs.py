@@ -53,7 +53,7 @@ Romans|Rom Ro
 2 Corinthians|2Cor 2Co
 Galatians|Gal
 Ephesians|Eph
-Philippians|Phil Php
+Philippians|Phi Phil Php
 Colossians|Col
 1 Thessalonians|1Thess 1Thes 1Th
 2 Thessalonians|2Thess 2Thes 2Th
